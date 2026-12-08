@@ -1,0 +1,909 @@
+package com.example.ui.screens
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DriveFileMove
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.auth.DriveAuthorizationHelper
+import com.example.model.DownloadState
+import com.example.model.Folder
+import com.example.model.PdfDoc
+import com.example.ui.components.SyncCenterSheet
+import com.example.ui.components.SyncStatusPill
+import com.example.viewmodel.LibraryFilterOption
+import com.example.viewmodel.LibrarySortOption
+import com.example.viewmodel.LibraryViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LibraryScreen(
+    viewModel: LibraryViewModel,
+    userEmail: String?,
+    currentDeviceId: String,
+    driveAuthHelper: DriveAuthorizationHelper,
+    onDriveAuthorized: () -> Unit,
+    onOpenDocument: (String) -> Unit,
+    onSignOut: () -> Unit
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var showSearchBar by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showSyncSheet by remember { mutableStateOf(false) }
+    var showCreateFolderDialog by remember { mutableStateOf(false) }
+    var renamingFolder by remember { mutableStateOf<Folder?>(null) }
+    var renamingDoc by remember { mutableStateOf<PdfDoc?>(null) }
+    var movingDoc by remember { mutableStateOf<PdfDoc?>(null) }
+    var deletingDoc by remember { mutableStateOf<PdfDoc?>(null) }
+    var deletingFolder by remember { mutableStateOf<Folder?>(null) }
+
+    val pdfPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importPdf(uri)
+        }
+    }
+
+    val driveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val activity = context as? Activity
+        if (result.resultCode == Activity.RESULT_OK && activity != null) {
+            if (driveAuthHelper.handleConsentResult(activity, result.data)) {
+                onDriveAuthorized()
+                scope.launch { snackbarHostState.showSnackbar("Google Drive App Folder connected") }
+            } else {
+                scope.launch {
+                    snackbarHostState.showSnackbar("Google Drive authorization did not return a token. Notes still sync automatically.")
+                }
+            }
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "Google Drive access cancelled or blocked (if Error 403, add your Google account to OAuth Test Users). Notes still sync."
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    BackHandler(enabled = state.currentFolderId != null || showSearchBar) {
+        if (showSearchBar) {
+            showSearchBar = false
+            viewModel.updateSearchQuery("")
+        } else {
+            viewModel.navigateUpFolder()
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                ),
+                title = {
+                    if (showSearchBar) {
+                        OutlinedTextField(
+                            value = state.searchQuery,
+                            onValueChange = viewModel::updateSearchQuery,
+                            placeholder = { Text("Search PDFs & folders…") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("library_search_input"),
+                            trailingIcon = {
+                                IconButton(onClick = {
+                                    viewModel.updateSearchQuery("")
+                                    showSearchBar = false
+                                }) {
+                                    Icon(Icons.Filled.Close, "Close search")
+                                }
+                            }
+                        )
+                    } else {
+                        Text(
+                            text = "ScholarInk",
+                            style = MaterialTheme.typography.headlineMedium
+                        )
+                    }
+                },
+                actions = {
+                    if (!showSearchBar) {
+                        SyncStatusPill(
+                            syncStatus = state.syncStatus,
+                            onClick = { showSyncSheet = true },
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                        IconButton(
+                            onClick = { showSearchBar = true },
+                            modifier = Modifier.testTag("library_search_button")
+                        ) {
+                            Icon(Icons.Filled.Search, "Search library")
+                        }
+                        IconButton(
+                            onClick = { showCreateFolderDialog = true },
+                            modifier = Modifier.testTag("create_folder_button")
+                        ) {
+                            Icon(Icons.Filled.CreateNewFolder, "New folder")
+                        }
+                        IconButton(
+                            onClick = { showSyncSheet = true },
+                            modifier = Modifier.testTag("sync_settings_button")
+                        ) {
+                            Icon(Icons.Filled.Settings, "Sync settings")
+                        }
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                icon = {
+                    if (state.isImporting) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Filled.Add, null)
+                    }
+                },
+                text = { Text(if (state.isImporting) "Importing…" else "Import PDF") },
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.testTag("import_pdf_fab")
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            // Folder breadcrumb trail
+            if (state.breadcrumbs.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.clickable { viewModel.openFolder(null) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Filled.Home, "Root library", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Library", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                    state.breadcrumbs.forEach { folder ->
+                        Icon(
+                            Icons.Filled.ChevronRight,
+                            null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (folder.id == state.currentFolderId) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            modifier = Modifier.clickable { viewModel.openFolder(folder.id) }
+                        ) {
+                            Text(
+                                text = folder.name,
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Filter chips + Sort dropdown
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LibraryFilterOption.entries.forEach { opt ->
+                        FilterChip(
+                            selected = state.filterOption == opt,
+                            onClick = { viewModel.setFilterOption(opt) },
+                            label = { Text(opt.label) }
+                        )
+                    }
+                }
+                Box {
+                    TextButton(onClick = { showSortMenu = true }) {
+                        Icon(Icons.AutoMirrored.Filled.Sort, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(state.sortOption.label)
+                    }
+                    DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                        LibrarySortOption.entries.forEach { opt ->
+                            DropdownMenuItem(
+                                text = { Text(opt.label) },
+                                onClick = {
+                                    viewModel.setSortOption(opt)
+                                    showSortMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Drive banner prompt if user hasn't authorized Drive App Folder yet
+            if (!state.syncStatus.driveAuthorized && state.syncStatus.isOnline) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enable Cloud PDF Sync", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Connect Google Drive App Folder to automatically sync PDF files across devices.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(onClick = {
+                            val activity = context as? Activity ?: return@TextButton
+                            scope.launch {
+                                driveAuthHelper.requestInteractiveAuthorization(activity) { req ->
+                                    driveConsentLauncher.launch(req)
+                                }.onSuccess { token ->
+                                    if (!token.isNullOrBlank()) {
+                                        onDriveAuthorized()
+                                        snackbarHostState.showSnackbar("Google Drive App Folder connected")
+                                    }
+                                }.onFailure { err ->
+                                    snackbarHostState.showSnackbar(
+                                        "Google Drive error: ${err.localizedMessage ?: "Check OAuth consent configuration"}"
+                                    )
+                                }
+                            }
+                        }) {
+                            Text("Connect")
+                        }
+                    }
+                }
+            }
+
+            if (state.childFolders.isEmpty() && state.documents.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        val emptyHeroBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, context) {
+                            value = withContext(Dispatchers.IO) {
+                                BitmapFactory.decodeResource(context.resources, R.drawable.img_study_desk_hero)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(240.dp)
+                                .height(135.dp)
+                                .clip(MaterialTheme.shapes.medium)
+                                .background(MaterialTheme.colorScheme.surface)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium)
+                        ) {
+                            if (emptyHeroBitmap != null) {
+                                Image(
+                                    bitmap = emptyHeroBitmap!!.asImageBitmap(),
+                                    contentDescription = "Empty study library",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (state.searchQuery.isNotBlank()) "No matching PDFs or folders" else "Your study desk is ready",
+                            style = MaterialTheme.typography.headlineSmall
+                        )
+                        Text(
+                            text = if (state.searchQuery.isNotBlank()) {
+                                "Try a different keyword or clear your search filter."
+                            } else {
+                                "Tap Import PDF to add textbooks, papers, or problem sets. Everything syncs across your devices."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 164.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(state.childFolders, key = { "folder_${it.id}" }) { folder ->
+                        FolderCard(
+                            folder = folder,
+                            onClick = { viewModel.openFolder(folder.id) },
+                            onRename = { renamingFolder = folder },
+                            onDelete = { deletingFolder = folder }
+                        )
+                    }
+                    items(state.documents, key = { "doc_${it.id}" }) { doc ->
+                        val annCount = state.annotationCounts[doc.id] ?: 0
+                        DocumentCard(
+                            doc = doc,
+                            annotationCount = annCount,
+                            isDownloading = state.openingDocId == doc.id || doc.downloadState == DownloadState.DOWNLOADING,
+                            onClick = {
+                                viewModel.openDocument(doc, onReadyToOpen = onOpenDocument)
+                            },
+                            onRename = { renamingDoc = doc },
+                            onMove = { movingDoc = doc },
+                            onShare = {
+                                val path = doc.localFilePath
+                                if (path.isNullOrBlank() || !File(path).exists()) {
+                                    scope.launch { snackbarHostState.showSnackbar("Download PDF first before sharing") }
+                                } else {
+                                    val file = File(path)
+                                    val shareUri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        file
+                                    )
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/pdf"
+                                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                                        putExtra(Intent.EXTRA_SUBJECT, doc.title)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share ${doc.title}"))
+                                }
+                            },
+                            onDelete = { deletingDoc = doc }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSyncSheet) {
+        SyncCenterSheet(
+            userEmail = userEmail,
+            syncStatus = state.syncStatus,
+            preferences = state.preferences,
+            connectedDevices = state.connectedDevices,
+            currentDeviceId = currentDeviceId,
+            onDismiss = { showSyncSheet = false },
+            onSyncNow = viewModel::syncNow,
+            onAuthorizeDrive = {
+                val activity = context as? Activity ?: return@SyncCenterSheet
+                scope.launch {
+                    driveAuthHelper.requestInteractiveAuthorization(activity) { req ->
+                        driveConsentLauncher.launch(req)
+                    }.onSuccess { token ->
+                        if (!token.isNullOrBlank()) {
+                            onDriveAuthorized()
+                            snackbarHostState.showSnackbar("Google Drive App Folder connected")
+                        }
+                    }.onFailure { err ->
+                        snackbarHostState.showSnackbar(
+                            "Google Drive error: ${err.localizedMessage ?: "Check OAuth consent configuration"}"
+                        )
+                    }
+                }
+            },
+            onUpdatePreferences = viewModel::updatePreferences,
+            onClearCache = viewModel::clearLocalCache,
+            onRemoveDevice = viewModel::removeConnectedDevice,
+            onSignOut = {
+                showSyncSheet = false
+                onSignOut()
+            }
+        )
+    }
+
+    if (showCreateFolderDialog) {
+        TextPromptDialog(
+            title = "New Study Folder",
+            initialValue = "",
+            confirmLabel = "Create",
+            onDismiss = { showCreateFolderDialog = false },
+            onConfirm = { name ->
+                viewModel.createFolder(name)
+                showCreateFolderDialog = false
+            }
+        )
+    }
+
+    renamingFolder?.let { folder ->
+        TextPromptDialog(
+            title = "Rename Folder",
+            initialValue = folder.name,
+            confirmLabel = "Save",
+            onDismiss = { renamingFolder = null },
+            onConfirm = { name ->
+                viewModel.renameFolder(folder, name)
+                renamingFolder = null
+            }
+        )
+    }
+
+    renamingDoc?.let { doc ->
+        TextPromptDialog(
+            title = "Rename PDF",
+            initialValue = doc.title,
+            confirmLabel = "Save",
+            onDismiss = { renamingDoc = null },
+            onConfirm = { name ->
+                viewModel.renameDocument(doc, name)
+                renamingDoc = null
+            }
+        )
+    }
+
+    movingDoc?.let { doc ->
+        MoveToFolderDialog(
+            folders = state.allFolders,
+            currentFolderId = doc.folderId,
+            onDismiss = { movingDoc = null },
+            onSelectFolder = { targetId ->
+                viewModel.moveDocument(doc, targetId)
+                movingDoc = null
+            }
+        )
+    }
+
+    deletingDoc?.let { doc ->
+        AlertDialog(
+            onDismissRequest = { deletingDoc = null },
+            title = { Text("Delete PDF?") },
+            text = { Text("Remove \"${doc.title}\" and its synced annotations across your connected devices?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteDocument(doc)
+                    deletingDoc = null
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingDoc = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    deletingFolder?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { deletingFolder = null },
+            title = { Text("Delete Folder?") },
+            text = { Text("Delete folder \"${folder.name}\"?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteFolder(folder)
+                    deletingFolder = null
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingFolder = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun FolderCard(
+    folder: Folder,
+    onClick: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium)
+            .testTag("folder_card_${folder.id}")
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Folder,
+                contentDescription = "Folder",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(28.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = folder.name,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Box {
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(Icons.Filled.MoreVert, "Folder options")
+                }
+                DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Rename") },
+                        leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                        onClick = { menuExpanded = false; onRename() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete") },
+                        leadingIcon = { Icon(Icons.Filled.DeleteOutline, null) },
+                        onClick = { menuExpanded = false; onDelete() }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DocumentCard(
+    doc: PdfDoc,
+    annotationCount: Int,
+    isDownloading: Boolean,
+    onClick: () -> Unit,
+    onRename: () -> Unit,
+    onMove: () -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val thumbBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, doc.thumbnailPath) {
+        value = withContext(Dispatchers.IO) {
+            val path = doc.thumbnailPath ?: return@withContext null
+            val f = File(path)
+            if (f.exists()) BitmapFactory.decodeFile(path) else null
+        }
+    }
+
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium)
+            .testTag("document_card_${doc.id}")
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.75f)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap!!.asImageBitmap(),
+                        contentDescription = "Preview of ${doc.title}",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Filled.PictureAsPdf,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
+                        modifier = Modifier.size(44.dp)
+                    )
+                }
+
+                // Cloud / Local status badge
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        when {
+                            isDownloading -> {
+                                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
+                                Text("Loading", style = MaterialTheme.typography.labelSmall)
+                            }
+                            doc.localFilePath.isNullOrBlank() && !doc.driveFileId.isNullOrBlank() -> {
+                                Icon(Icons.Filled.CloudDownload, "Cloud only", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text("Cloud", style = MaterialTheme.typography.labelSmall)
+                            }
+                            !doc.driveFileId.isNullOrBlank() -> {
+                                Icon(Icons.Filled.CloudDone, "Synced", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.secondary)
+                                Text("Synced", style = MaterialTheme.typography.labelSmall)
+                            }
+                            else -> {
+                                Icon(Icons.Filled.Upload, "Local pending upload", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.tertiary)
+                                Text("Local", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = doc.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    val pageTotal = doc.pageCount.coerceAtLeast(1)
+                    val cur = (doc.lastReadPage + 1).coerceIn(1, pageTotal)
+                    Text(
+                        text = "Page $cur / $pageTotal" + if (annotationCount > 0) " • $annotationCount notes" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(Icons.Filled.MoreVert, "Document actions", modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                            onClick = { menuExpanded = false; onRename() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move to Folder") },
+                            leadingIcon = { Icon(Icons.Filled.DriveFileMove, null) },
+                            onClick = { menuExpanded = false; onMove() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Share PDF") },
+                            leadingIcon = { Icon(Icons.Filled.Share, null) },
+                            onClick = { menuExpanded = false; onShare() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete") },
+                            leadingIcon = { Icon(Icons.Filled.DeleteOutline, null) },
+                            onClick = { menuExpanded = false; onDelete() }
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+            val progress = ((doc.lastReadPage + 1).toFloat() / doc.pageCount.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surface
+            )
+        }
+    }
+}
+
+@Composable
+private fun TextPromptDialog(
+    title: String,
+    initialValue: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var text by remember { mutableStateOf(initialValue) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(text) }, enabled = text.isNotBlank()) {
+                Text(confirmLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun MoveToFolderDialog(
+    folders: List<Folder>,
+    currentFolderId: String?,
+    onDismiss: () -> Unit,
+    onSelectFolder: (String?) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Move Document") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(
+                    onClick = { onSelectFolder(null) },
+                    enabled = currentFolderId != null,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Filled.Home, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Root Library", modifier = Modifier.weight(1f))
+                }
+                folders.forEach { folder ->
+                    TextButton(
+                        onClick = { onSelectFolder(folder.id) },
+                        enabled = folder.id != currentFolderId,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Filled.Folder, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(folder.name, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}

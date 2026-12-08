@@ -1,0 +1,437 @@
+package com.example.ui.components
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FolderSpecial
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.model.ConnectedDevice
+import com.example.model.ReadingPreferences
+import com.example.model.ScrollMode
+import com.example.model.SyncPhase
+import com.example.model.SyncStatusUi
+import java.text.DateFormat
+import java.util.Date
+
+@Composable
+fun SyncStatusPill(
+    syncStatus: SyncStatusUi,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bgColor by animateColorAsState(
+        targetValue = when (syncStatus.phase) {
+            SyncPhase.SYNCED -> MaterialTheme.colorScheme.secondaryContainer
+            SyncPhase.SYNCING -> MaterialTheme.colorScheme.primaryContainer
+            SyncPhase.OFFLINE -> MaterialTheme.colorScheme.surfaceVariant
+            SyncPhase.SYNC_FAILED -> MaterialTheme.colorScheme.errorContainer
+        },
+        label = "syncPillBg"
+    )
+    val fgColor = when (syncStatus.phase) {
+        SyncPhase.SYNCED -> MaterialTheme.colorScheme.onSecondaryContainer
+        SyncPhase.SYNCING -> MaterialTheme.colorScheme.onPrimaryContainer
+        SyncPhase.OFFLINE -> MaterialTheme.colorScheme.onSurfaceVariant
+        SyncPhase.SYNC_FAILED -> MaterialTheme.colorScheme.onErrorContainer
+    }
+    val label = when (syncStatus.phase) {
+        SyncPhase.SYNCED -> when {
+            !syncStatus.driveAuthorized && syncStatus.pendingCount > 0 -> "Notes Synced"
+            syncStatus.pendingCount > 0 -> "Synced (${syncStatus.pendingCount})"
+            else -> "Synced"
+        }
+        SyncPhase.SYNCING -> "Syncing…"
+        SyncPhase.OFFLINE -> if (syncStatus.pendingCount > 0) "Offline • ${syncStatus.pendingCount}" else "Offline"
+        SyncPhase.SYNC_FAILED -> "Sync issue"
+    }
+
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .testTag("sync_status_pill"),
+        color = bgColor,
+        shape = RoundedCornerShape(50)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            when (syncStatus.phase) {
+                SyncPhase.SYNCED -> Icon(Icons.Filled.CloudDone, "Synced", tint = fgColor, modifier = Modifier.size(16.dp))
+                SyncPhase.SYNCING -> CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = fgColor
+                )
+                SyncPhase.OFFLINE -> Icon(Icons.Filled.CloudOff, "Offline", tint = fgColor, modifier = Modifier.size(16.dp))
+                SyncPhase.SYNC_FAILED -> Icon(Icons.Filled.ErrorOutline, "Sync failed", tint = fgColor, modifier = Modifier.size(16.dp))
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = fgColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SyncCenterSheet(
+    userEmail: String?,
+    syncStatus: SyncStatusUi,
+    preferences: ReadingPreferences,
+    connectedDevices: List<ConnectedDevice>,
+    currentDeviceId: String,
+    onDismiss: () -> Unit,
+    onSyncNow: () -> Unit,
+    onAuthorizeDrive: () -> Unit,
+    onUpdatePreferences: ((ReadingPreferences) -> ReadingPreferences) -> Unit,
+    onClearCache: () -> Unit,
+    onRemoveDevice: (String) -> Unit,
+    onSignOut: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceVariant
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .navigationBarsPadding()
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Cloud Sync & Preferences",
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                    if (!userEmail.isNullOrBlank()) {
+                        Text(
+                            text = userEmail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Button(
+                    onClick = onSyncNow,
+                    enabled = syncStatus.phase != SyncPhase.SYNCING,
+                    modifier = Modifier.testTag("sync_now_button")
+                ) {
+                    Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Sync Now")
+                }
+            }
+
+            // Status summary card
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CloudSync,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        val syncTimeStr = if (syncStatus.lastSyncMs > 0L) {
+                            DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(syncStatus.lastSyncMs))
+                        } else "Pending initial sync"
+                        Text(
+                            text = "Last synced: $syncTimeStr • Queued: ${syncStatus.pendingCount}",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    if (!syncStatus.lastError.isNullOrBlank()) {
+                        Text(
+                            text = syncStatus.lastError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.FolderSpecial,
+                                contentDescription = null,
+                                tint = if (syncStatus.driveAuthorized) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                            )
+                            Column {
+                                Text(
+                                    text = "Google Drive App Folder",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = if (syncStatus.driveAuthorized) {
+                                        "Connected — PDF binaries sync privately"
+                                    } else {
+                                        "Notes sync automatically. Connect Drive to sync PDFs across devices (requires OAuth Test User access while Testing)."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (!syncStatus.driveAuthorized) {
+                            OutlinedButton(
+                                onClick = onAuthorizeDrive,
+                                modifier = Modifier.testTag("connect_drive_button")
+                            ) {
+                                Text("Connect")
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.secondary)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Reading & Sync Settings
+            Text("Reading & Sync Settings", style = MaterialTheme.typography.titleMedium)
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Default Scrolling Mode", style = MaterialTheme.typography.bodyMedium)
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = preferences.defaultScrollMode == ScrollMode.VERTICAL_CONTINUOUS,
+                        onClick = { onUpdatePreferences { it.copy(defaultScrollMode = ScrollMode.VERTICAL_CONTINUOUS) } },
+                        shape = SegmentedButtonDefaults.itemShape(0, 2)
+                    ) {
+                        Text("Vertical Scroll")
+                    }
+                    SegmentedButton(
+                        selected = preferences.defaultScrollMode == ScrollMode.HORIZONTAL_PAGER,
+                        onClick = { onUpdatePreferences { it.copy(defaultScrollMode = ScrollMode.HORIZONTAL_PAGER) } },
+                        shape = SegmentedButtonDefaults.itemShape(1, 2)
+                    ) {
+                        Text("Horizontal Page")
+                    }
+                }
+            }
+
+            Column {
+                Text(
+                    text = "Page Spacing (${preferences.pageSpacingDp} dp)",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Slider(
+                    value = preferences.pageSpacingDp.toFloat(),
+                    onValueChange = { v -> onUpdatePreferences { it.copy(pageSpacingDp = v.toInt()) } },
+                    valueRange = 0f..32f,
+                    steps = 7
+                )
+            }
+
+            SettingSwitchRow(
+                title = "Wi-Fi Only Sync",
+                subtitle = "Pause cloud transfers on metered mobile data",
+                checked = preferences.wifiOnlySync,
+                icon = Icons.Filled.Wifi,
+                onCheckedChange = { checked -> onUpdatePreferences { it.copy(wifiOnlySync = checked) } }
+            )
+
+            SettingSwitchRow(
+                title = "Auto-Download Cloud PDFs",
+                subtitle = "Automatically cache PDFs added on other devices",
+                checked = preferences.autoDownloadCloudPdfs,
+                icon = Icons.Filled.CloudSync,
+                onCheckedChange = { checked -> onUpdatePreferences { it.copy(autoDownloadCloudPdfs = checked) } }
+            )
+
+            SettingSwitchRow(
+                title = "Dark Study Theme",
+                subtitle = "Warm charcoal paper theme for low-glare reading",
+                checked = preferences.darkStudyTheme,
+                icon = Icons.Filled.Devices,
+                onCheckedChange = { checked -> onUpdatePreferences { it.copy(darkStudyTheme = checked) } }
+            )
+
+            // Connected Devices
+            Text("Connected Devices (${connectedDevices.size})", style = MaterialTheme.typography.titleMedium)
+            if (connectedDevices.isEmpty()) {
+                Text(
+                    text = "This device will appear once initial sync completes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    connectedDevices.forEach { dev ->
+                        val isThisDevice = dev.id == currentDeviceId
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.Smartphone, null, tint = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isThisDevice) "${dev.deviceName} (This device)" else dev.deviceName,
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                                        .format(Date(dev.lastSyncMs))
+                                    Text(
+                                        text = "Active $time",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (!isThisDevice) {
+                                    IconButton(onClick = { onRemoveDevice(dev.id) }) {
+                                        Icon(Icons.Filled.DeleteOutline, "Remove device")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                TextButton(
+                    onClick = onClearCache,
+                    modifier = Modifier.testTag("clear_cache_button")
+                ) {
+                    Text("Clear Local Cache")
+                }
+                OutlinedButton(
+                    onClick = onSignOut,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("sign_out_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Logout, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Sign Out")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

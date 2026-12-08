@@ -1,0 +1,6 @@
+{
+  "name": "ScholarInk",
+  "description": "Offline-first Android PDF study reader with automatic Google Drive App Folder and Firestore cloud sync, text highlighting, and stylus handwriting annotations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

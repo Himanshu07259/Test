@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="warm_paper_bg">#FFFAF7F0</color>
+    <color name="warm_paper_surface">#FFF2ECE0</color>
+    <color name="espresso_ink">#FF1F1B16</color>
+    <color name="amber_accent">#FFB45309</color>
+</resources>

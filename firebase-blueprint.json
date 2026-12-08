@@ -1,0 +1,163 @@
+{
+  "entities": {
+    "Folder": {
+      "title": "Folder",
+      "description": "Hierarchical study folder for organizing PDFs across devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "parentFolderId": { "type": "string", "description": "Optional parent folder UUID" },
+        "name": { "type": "string", "description": "Folder display name" },
+        "version": { "type": "integer", "description": "Monotonic optimistic sync version" },
+        "updatedAtClientMs": { "type": "integer", "description": "Client epoch milliseconds of last mutation" },
+        "updatedByDeviceId": { "type": "string", "description": "Device ID that authored the mutation" },
+        "deleted": { "type": "boolean", "description": "Soft-delete tombstone flag" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp" }
+      },
+      "required": ["userId", "name", "version", "updatedAtClientMs", "updatedByDeviceId", "deleted", "createdAt", "updatedAt"]
+    },
+    "PdfDocument": {
+      "title": "PdfDocument",
+      "description": "Cloud-synced PDF metadata, Drive file association, and reading progress.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "folderId": { "type": "string", "description": "Optional parent folder UUID" },
+        "title": { "type": "string", "description": "Document display title" },
+        "contentHash": { "type": "string", "description": "SHA-256 hash of PDF binary for deduplication" },
+        "fileSizeBytes": { "type": "integer", "description": "Byte length of PDF file" },
+        "pageCount": { "type": "integer", "description": "Total PDF page count" },
+        "driveFileId": { "type": "string", "description": "Google Drive App Folder file ID" },
+        "lastReadPage": { "type": "integer", "description": "Zero-indexed last read page" },
+        "lastZoomScale": { "type": "number", "description": "Last normalized zoom scale (>= 1.0)" },
+        "scrollMode": { "type": "string", "enum": ["VERTICAL_CONTINUOUS", "HORIZONTAL_PAGER"] },
+        "rotationDegrees": { "type": "integer", "description": "Page rotation in 90-degree increments" },
+        "version": { "type": "integer", "description": "Monotonic sync version" },
+        "updatedAtClientMs": { "type": "integer", "description": "Client epoch milliseconds" },
+        "updatedByDeviceId": { "type": "string", "description": "Mutating device ID" },
+        "deleted": { "type": "boolean", "description": "Soft-delete tombstone flag" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp" }
+      },
+      "required": ["userId", "title", "contentHash", "fileSizeBytes", "pageCount", "lastReadPage", "lastZoomScale", "scrollMode", "rotationDegrees", "version", "updatedAtClientMs", "updatedByDeviceId", "deleted", "createdAt", "updatedAt"]
+    },
+    "Annotation": {
+      "title": "Annotation",
+      "description": "Individual normalized PDF annotation (highlight, handwriting, shape, sticky note).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "documentId": { "type": "string" },
+        "pageIndex": { "type": "integer" },
+        "type": {
+          "type": "string",
+          "enum": [
+            "TEXT_HIGHLIGHT",
+            "TEXT_UNDERLINE",
+            "TEXT_STRIKETHROUGH",
+            "FREEHAND_PEN",
+            "FREEHAND_HIGHLIGHT",
+            "SHAPE_LINE",
+            "SHAPE_ARROW",
+            "SHAPE_RECT",
+            "SHAPE_CIRCLE",
+            "TEXT_NOTE",
+            "STICKY_NOTE"
+          ]
+        },
+        "colorArgb": { "type": "integer" },
+        "strokeWidthNorm": { "type": "number" },
+        "opacity": { "type": "number" },
+        "payloadJson": { "type": "string" },
+        "textContent": { "type": "string" },
+        "anchorText": { "type": "string" },
+        "version": { "type": "integer" },
+        "updatedAtClientMs": { "type": "integer" },
+        "updatedByDeviceId": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "documentId", "pageIndex", "type", "colorArgb", "strokeWidthNorm", "opacity", "payloadJson", "version", "updatedAtClientMs", "updatedByDeviceId", "deleted", "createdAt", "updatedAt"]
+    },
+    "Bookmark": {
+      "title": "Bookmark",
+      "description": "User-created page bookmark synced per document.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "documentId": { "type": "string" },
+        "pageIndex": { "type": "integer" },
+        "label": { "type": "string" },
+        "version": { "type": "integer" },
+        "updatedAtClientMs": { "type": "integer" },
+        "updatedByDeviceId": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "documentId", "pageIndex", "label", "version", "updatedAtClientMs", "updatedByDeviceId", "deleted", "createdAt", "updatedAt"]
+    },
+    "ReadingPreferences": {
+      "title": "ReadingPreferences",
+      "description": "Global reading and sync preferences synchronized across user devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "defaultScrollMode": { "type": "string", "enum": ["VERTICAL_CONTINUOUS", "HORIZONTAL_PAGER"] },
+        "pageSpacingDp": { "type": "integer" },
+        "wifiOnlySync": { "type": "boolean" },
+        "autoDownloadCloudPdfs": { "type": "boolean" },
+        "darkStudyTheme": { "type": "boolean" },
+        "customPaletteJson": { "type": "string" },
+        "version": { "type": "integer" },
+        "updatedAtClientMs": { "type": "integer" },
+        "updatedByDeviceId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "defaultScrollMode", "pageSpacingDp", "wifiOnlySync", "autoDownloadCloudPdfs", "darkStudyTheme", "version", "updatedAtClientMs", "updatedByDeviceId", "createdAt", "updatedAt"]
+    },
+    "ConnectedDevice": {
+      "title": "ConnectedDevice",
+      "description": "Registered Android device connected to the user's ScholarInk sync account.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "platform": { "type": "string" },
+        "lastSyncMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "deviceName", "platform", "lastSyncMs", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/Folder" },
+      "description": "User-scoped study folder hierarchy."
+    },
+    "/users/{userId}/documents/{docId}": {
+      "schema": { "$ref": "#/entities/PdfDocument" },
+      "description": "User-scoped PDF metadata, Drive IDs, and reading progress."
+    },
+    "/users/{userId}/documents/{docId}/annotations/{annotationId}": {
+      "schema": { "$ref": "#/entities/Annotation" },
+      "description": "Granular per-annotation documents for conflict-free incremental sync."
+    },
+    "/users/{userId}/documents/{docId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/Bookmark" },
+      "description": "User-created bookmarks within a PDF document."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/ReadingPreferences" },
+      "description": "User reading and sync preferences."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/ConnectedDevice" },
+      "description": "Connected Android devices registry."
+    }
+  }
+}

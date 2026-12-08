@@ -1,0 +1,234 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidScrollMode(mode) {
+      return mode in ['VERTICAL_CONTINUOUS', 'HORIZONTAL_PAGER'];
+    }
+
+    function isValidAnnotationType(t) {
+      return t in [
+        'TEXT_HIGHLIGHT',
+        'TEXT_UNDERLINE',
+        'TEXT_STRIKETHROUGH',
+        'FREEHAND_PEN',
+        'FREEHAND_HIGHLIGHT',
+        'SHAPE_LINE',
+        'SHAPE_ARROW',
+        'SHAPE_RECT',
+        'SHAPE_CIRCLE',
+        'TEXT_NOTE',
+        'STICKY_NOTE'
+      ];
+    }
+
+    function isValidFolder(data, userId) {
+      return data.userId == userId &&
+             (!('parentFolderId' in data) || (data.parentFolderId is string && isValidId(data.parentFolderId))) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             data.version is int && data.version >= 1 &&
+             data.updatedAtClientMs is int && data.updatedAtClientMs >= 0 &&
+             data.updatedByDeviceId is string && data.updatedByDeviceId.size() >= 1 && data.updatedByDeviceId.size() <= 128 &&
+             data.deleted is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDocument(data, userId) {
+      return data.userId == userId &&
+             (!('folderId' in data) || (data.folderId is string && isValidId(data.folderId))) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+             data.contentHash is string && data.contentHash.size() >= 16 && data.contentHash.size() <= 128 &&
+             data.fileSizeBytes is int && data.fileSizeBytes >= 0 &&
+             data.pageCount is int && data.pageCount >= 0 &&
+             (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() >= 1 && data.driveFileId.size() <= 256)) &&
+             data.lastReadPage is int && data.lastReadPage >= 0 &&
+             data.lastZoomScale is number && data.lastZoomScale >= 1.0 && data.lastZoomScale <= 10.0 &&
+             data.scrollMode is string && isValidScrollMode(data.scrollMode) &&
+             data.rotationDegrees is int && data.rotationDegrees in [0, 90, 180, 270] &&
+             data.version is int && data.version >= 1 &&
+             data.updatedAtClientMs is int && data.updatedAtClientMs >= 0 &&
+             data.updatedByDeviceId is string && data.updatedByDeviceId.size() >= 1 && data.updatedByDeviceId.size() <= 128 &&
+             data.deleted is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAnnotation(data, userId, docId) {
+      return data.userId == userId &&
+             data.documentId == docId &&
+             data.pageIndex is int && data.pageIndex >= 0 &&
+             data.type is string && isValidAnnotationType(data.type) &&
+             data.colorArgb is int &&
+             data.strokeWidthNorm is number && data.strokeWidthNorm >= 0.0 && data.strokeWidthNorm <= 0.5 &&
+             data.opacity is number && data.opacity >= 0.0 && data.opacity <= 1.0 &&
+             data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 300000 &&
+             (!('textContent' in data) || (data.textContent is string && data.textContent.size() <= 10000)) &&
+             (!('anchorText' in data) || (data.anchorText is string && data.anchorText.size() <= 4000)) &&
+             data.version is int && data.version >= 1 &&
+             data.updatedAtClientMs is int && data.updatedAtClientMs >= 0 &&
+             data.updatedByDeviceId is string && data.updatedByDeviceId.size() >= 1 && data.updatedByDeviceId.size() <= 128 &&
+             data.deleted is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidBookmark(data, userId, docId) {
+      return data.userId == userId &&
+             data.documentId == docId &&
+             data.pageIndex is int && data.pageIndex >= 0 &&
+             data.label is string && data.label.size() >= 1 && data.label.size() <= 200 &&
+             data.version is int && data.version >= 1 &&
+             data.updatedAtClientMs is int && data.updatedAtClientMs >= 0 &&
+             data.updatedByDeviceId is string && data.updatedByDeviceId.size() >= 1 && data.updatedByDeviceId.size() <= 128 &&
+             data.deleted is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPreferences(data, userId) {
+      return data.userId == userId &&
+             data.defaultScrollMode is string && isValidScrollMode(data.defaultScrollMode) &&
+             data.pageSpacingDp is int && data.pageSpacingDp >= 0 && data.pageSpacingDp <= 64 &&
+             data.wifiOnlySync is bool &&
+             data.autoDownloadCloudPdfs is bool &&
+             data.darkStudyTheme is bool &&
+             (!('customPaletteJson' in data) || (data.customPaletteJson is string && data.customPaletteJson.size() <= 4000)) &&
+             data.version is int && data.version >= 1 &&
+             data.updatedAtClientMs is int && data.updatedAtClientMs >= 0 &&
+             data.updatedByDeviceId is string && data.updatedByDeviceId.size() >= 1 && data.updatedByDeviceId.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDevice(data, userId) {
+      return data.userId == userId &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 40 &&
+             data.lastSyncMs is int && data.lastSyncMs >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      match /folders/{folderId} {
+        allow get: if isOwner(userId) && isValidId(folderId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(folderId) &&
+                         incoming().keys().hasAll(['userId', 'name', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'parentFolderId', 'name', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                         isValidFolder(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(folderId) &&
+                         isValidFolder(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['parentFolderId', 'name', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(folderId);
+      }
+
+      match /documents/{docId} {
+        allow get: if isOwner(userId) && isValidId(docId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(docId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'contentHash', 'fileSizeBytes', 'pageCount', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'folderId', 'title', 'contentHash', 'fileSizeBytes', 'pageCount', 'driveFileId', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                         isValidDocument(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(docId) &&
+                         isValidDocument(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().contentHash == existing().contentHash &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'title', 'driveFileId', 'pageCount', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'updatedAt'])
+                         );
+        allow delete: if isOwner(userId) && isValidId(docId);
+
+        match /annotations/{annotationId} {
+          allow get: if isOwner(userId) && isValidId(docId) && isValidId(annotationId);
+          allow list: if isOwner(userId) && isValidId(docId);
+          allow create: if isOwner(userId) && isValidId(docId) && isValidId(annotationId) &&
+                           incoming().keys().hasAll(['userId', 'documentId', 'pageIndex', 'type', 'colorArgb', 'strokeWidthNorm', 'opacity', 'payloadJson', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['userId', 'documentId', 'pageIndex', 'type', 'colorArgb', 'strokeWidthNorm', 'opacity', 'payloadJson', 'textContent', 'anchorText', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                           isValidAnnotation(incoming(), userId, docId);
+          allow update: if isOwner(userId) && isValidId(docId) && isValidId(annotationId) &&
+                           isValidAnnotation(incoming(), userId, docId) &&
+                           incoming().userId == existing().userId &&
+                           incoming().documentId == existing().documentId &&
+                           incoming().createdAt == existing().createdAt &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['pageIndex', 'type', 'colorArgb', 'strokeWidthNorm', 'opacity', 'payloadJson', 'textContent', 'anchorText', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'updatedAt']);
+          allow delete: if isOwner(userId) && isValidId(docId) && isValidId(annotationId);
+        }
+
+        match /bookmarks/{bookmarkId} {
+          allow get: if isOwner(userId) && isValidId(docId) && isValidId(bookmarkId);
+          allow list: if isOwner(userId) && isValidId(docId);
+          allow create: if isOwner(userId) && isValidId(docId) && isValidId(bookmarkId) &&
+                           incoming().keys().hasAll(['userId', 'documentId', 'pageIndex', 'label', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['userId', 'documentId', 'pageIndex', 'label', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                           isValidBookmark(incoming(), userId, docId);
+          allow update: if isOwner(userId) && isValidId(docId) && isValidId(bookmarkId) &&
+                           isValidBookmark(incoming(), userId, docId) &&
+                           incoming().userId == existing().userId &&
+                           incoming().documentId == existing().documentId &&
+                           incoming().createdAt == existing().createdAt &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['pageIndex', 'label', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'updatedAt']);
+          allow delete: if isOwner(userId) && isValidId(docId) && isValidId(bookmarkId);
+        }
+      }
+
+      match /preferences/{prefId} {
+        allow get: if isOwner(userId) && prefId == 'reading';
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && prefId == 'reading' &&
+                         incoming().keys().hasAll(['userId', 'defaultScrollMode', 'pageSpacingDp', 'wifiOnlySync', 'autoDownloadCloudPdfs', 'darkStudyTheme', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'defaultScrollMode', 'pageSpacingDp', 'wifiOnlySync', 'autoDownloadCloudPdfs', 'darkStudyTheme', 'customPaletteJson', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'createdAt', 'updatedAt']) &&
+                         isValidPreferences(incoming(), userId);
+        allow update: if isOwner(userId) && prefId == 'reading' &&
+                         isValidPreferences(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['defaultScrollMode', 'pageSpacingDp', 'wifiOnlySync', 'autoDownloadCloudPdfs', 'darkStudyTheme', 'customPaletteJson', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'updatedAt']);
+        allow delete: if isOwner(userId) && prefId == 'reading';
+      }
+
+      match /devices/{deviceId} {
+        allow get: if isOwner(userId) && isValidId(deviceId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(deviceId) &&
+                         incoming().keys().hasAll(['userId', 'deviceName', 'platform', 'lastSyncMs', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'deviceName', 'platform', 'lastSyncMs', 'createdAt', 'updatedAt']) &&
+                         isValidDevice(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(deviceId) &&
+                         isValidDevice(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'platform', 'lastSyncMs', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(deviceId);
+      }
+    }
+  }
+}

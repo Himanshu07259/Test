@@ -1,0 +1,830 @@
+package com.example.viewmodel
+
+import android.graphics.Bitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.sync.SyncCoordinator
+import com.example.model.AnnotationPayload
+import com.example.model.AnnotationTool
+import com.example.model.AnnotationType
+import com.example.model.Bookmark
+import com.example.model.NormPoint
+import com.example.model.NormRect
+import com.example.model.PdfAnnotation
+import com.example.model.PdfDoc
+import com.example.model.PdfOutlineItem
+import com.example.model.PdfSearchResult
+import com.example.model.ReadingPreferences
+import com.example.model.ScrollMode
+import com.example.model.SyncStatusUi
+import com.example.pdf.PdfDocumentManager
+import com.example.pdf.PdfPageDimension
+import com.example.pdf.PdfPageTextData
+import com.example.pdf.PdfRenderSession
+import com.example.pdf.PdfTextEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+sealed interface ReaderCommand {
+    data class Created(val annotation: PdfAnnotation) : ReaderCommand
+    data class Modified(val before: PdfAnnotation, val after: PdfAnnotation) : ReaderCommand
+    data class Deleted(val snapshot: PdfAnnotation) : ReaderCommand
+}
+
+data class TextSelectionState(
+    val pageIndex: Int,
+    val startCharIndex: Int,
+    val endCharIndex: Int,
+    val rects: List<NormRect>,
+    val selectedText: String
+)
+
+enum class FitPreset {
+    FIT_WIDTH,
+    FIT_PAGE
+}
+
+data class ReaderUiState(
+    val document: PdfDoc? = null,
+    val isLoadingPdf: Boolean = true,
+    val loadError: String? = null,
+    val pageCount: Int = 0,
+    val currentPage: Int = 0,
+    val zoomScale: Float = 1.0f, // 1.0f == Fit-to-Width minimum
+    val fitPreset: FitPreset = FitPreset.FIT_WIDTH,
+    val scrollMode: ScrollMode = ScrollMode.VERTICAL_CONTINUOUS,
+    val rotationDegrees: Int = 0,
+    val pageSpacingDp: Int = 12,
+    val isFullscreen: Boolean = false,
+    val activeTool: AnnotationTool = AnnotationTool.READ_PAN,
+    val penColorArgb: Long = 0xFF1E293BL,
+    val penWidthNorm: Float = 0.0042f,
+    val highlighterColorArgb: Long = 0xFFFDE047,
+    val highlighterWidthNorm: Float = 0.022f,
+    val highlighterOpacity: Float = 0.42f,
+    val eraserRadiusNorm: Float = 0.025f,
+    val annotations: List<PdfAnnotation> = emptyList(),
+    val bookmarks: List<Bookmark> = emptyList(),
+    val outline: List<PdfOutlineItem> = emptyList(),
+    val textSelection: TextSelectionState? = null,
+    val selectedAnnotationId: String? = null,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val searchResults: List<PdfSearchResult> = emptyList(),
+    val activeSearchIndex: Int = 0,
+    val syncStatus: SyncStatusUi = SyncStatusUi()
+)
+
+class ReaderViewModel(
+    private val userId: String,
+    private val docId: String,
+    private val syncCoordinator: SyncCoordinator,
+    private val pdfManager: PdfDocumentManager
+) : ViewModel() {
+
+    private var renderSession: PdfRenderSession? = null
+    private var textEngine: PdfTextEngine? = null
+    private var localPdfFile: File? = null
+    private var searchJob: Job? = null
+
+    private val undoStack = ArrayDeque<ReaderCommand>()
+    private val redoStack = ArrayDeque<ReaderCommand>()
+    private val pendingErasedIds = mutableSetOf<String>()
+
+    private val _isLoadingPdf = MutableStateFlow(true)
+    private val _loadError = MutableStateFlow<String?>(null)
+    private val _currentPage = MutableStateFlow(0)
+    private val _zoomScale = MutableStateFlow(1.0f)
+    private val _fitPreset = MutableStateFlow(FitPreset.FIT_WIDTH)
+    private val _scrollMode = MutableStateFlow(ScrollMode.VERTICAL_CONTINUOUS)
+    private val _rotationDegrees = MutableStateFlow(0)
+    private val _isFullscreen = MutableStateFlow(false)
+    private val _activeTool = MutableStateFlow(AnnotationTool.READ_PAN)
+    private val _penColorArgb = MutableStateFlow(0xFF1E293B)
+    private val _penWidthNorm = MutableStateFlow(0.0042f)
+    private val _highlighterColorArgb = MutableStateFlow(0xFFFDE047)
+    private val _highlighterWidthNorm = MutableStateFlow(0.022f)
+    private val _highlighterOpacity = MutableStateFlow(0.42f)
+    private val _eraserRadiusNorm = MutableStateFlow(0.025f)
+    private val _outline = MutableStateFlow<List<PdfOutlineItem>>(emptyList())
+    private val _textSelection = MutableStateFlow<TextSelectionState?>(null)
+    private val _selectedAnnotationId = MutableStateFlow<String?>(null)
+    private val _undoRedoFlags = MutableStateFlow(false to false)
+    private val _searchQuery = MutableStateFlow("")
+    private val _isSearching = MutableStateFlow(false)
+    private val _searchResults = MutableStateFlow<List<PdfSearchResult>>(emptyList())
+    private val _activeSearchIndex = MutableStateFlow(0)
+    private val _pageNavigationRequest = MutableSharedFlow<Int>(extraBufferCapacity = 4)
+    val pageNavigationRequest: SharedFlow<Int> = _pageNavigationRequest.asSharedFlow()
+
+    private val _events = MutableSharedFlow<String>()
+    val events: SharedFlow<String> = _events.asSharedFlow()
+
+    private var initializedFromDoc = false
+
+    private val toolConfigFlow = combine(
+        _activeTool,
+        _penColorArgb,
+        _penWidthNorm,
+        _highlighterColorArgb,
+        _highlighterWidthNorm
+    ) { tool, pCol, pW, hCol, hW ->
+        listOf(tool, pCol, pW, hCol, hW)
+    }.combine(
+        combine(_highlighterOpacity, _eraserRadiusNorm, _undoRedoFlags) { hOp, eRad, ur ->
+            Triple(hOp, eRad, ur)
+        }
+    ) { list, triple -> list to triple }
+
+    private val searchAndNavFlow = combine(
+        _searchQuery,
+        _isSearching,
+        _searchResults,
+        _activeSearchIndex,
+        _outline
+    ) { q, searching, res, idx, out ->
+        listOf(q, searching, res, idx, out)
+    }
+
+    private val viewportFlow = combine(
+        _currentPage,
+        _zoomScale,
+        _fitPreset,
+        _scrollMode,
+        _rotationDegrees
+    ) { page, zoom, fit, mode, rot ->
+        listOf(page, zoom, fit, mode, rot)
+    }.combine(_isFullscreen) { list, fs -> list to fs }
+
+    val uiState: StateFlow<ReaderUiState> = combine(
+        syncCoordinator.observeDocument(docId),
+        syncCoordinator.observeAnnotations(userId, docId),
+        syncCoordinator.observeBookmarks(userId, docId),
+        syncCoordinator.observePreferences(userId),
+        syncCoordinator.syncStatus,
+        combine(_isLoadingPdf, _loadError, _textSelection, _selectedAnnotationId) { l, e, sel, annId ->
+            listOf(l, e, sel, annId)
+        },
+        viewportFlow,
+        toolConfigFlow,
+        searchAndNavFlow
+    ) { arr ->
+        val doc = arr[0] as PdfDoc?
+        @Suppress("UNCHECKED_CAST")
+        val annotations = arr[1] as List<PdfAnnotation>
+        @Suppress("UNCHECKED_CAST")
+        val bookmarks = arr[2] as List<Bookmark>
+        val prefs = arr[3] as ReadingPreferences
+        val syncStatus = arr[4] as SyncStatusUi
+        @Suppress("UNCHECKED_CAST")
+        val loadAndSel = arr[5] as List<Any?>
+        @Suppress("UNCHECKED_CAST")
+        val vpPair = arr[6] as Pair<List<Any>, Boolean>
+        @Suppress("UNCHECKED_CAST")
+        val toolPair = arr[7] as Pair<List<Any>, Triple<Float, Float, Pair<Boolean, Boolean>>>
+        @Suppress("UNCHECKED_CAST")
+        val searchList = arr[8] as List<Any>
+
+        val vp = vpPair.first
+        val tools = toolPair.first
+        val toolExtra = toolPair.second
+
+        ReaderUiState(
+            document = doc,
+            isLoadingPdf = loadAndSel[0] as Boolean,
+            loadError = loadAndSel[1] as String?,
+            pageCount = renderSession?.pageCount ?: (doc?.pageCount ?: 0),
+            currentPage = vp[0] as Int,
+            zoomScale = vp[1] as Float,
+            fitPreset = vp[2] as FitPreset,
+            scrollMode = vp[3] as ScrollMode,
+            rotationDegrees = vp[4] as Int,
+            pageSpacingDp = prefs.pageSpacingDp,
+            isFullscreen = vpPair.second,
+            activeTool = tools[0] as AnnotationTool,
+            penColorArgb = tools[1] as Long,
+            penWidthNorm = tools[2] as Float,
+            highlighterColorArgb = tools[3] as Long,
+            highlighterWidthNorm = tools[4] as Float,
+            highlighterOpacity = toolExtra.first,
+            eraserRadiusNorm = toolExtra.second,
+            annotations = annotations,
+            bookmarks = bookmarks,
+            outline = searchList[4] as List<PdfOutlineItem>,
+            textSelection = loadAndSel[2] as TextSelectionState?,
+            selectedAnnotationId = loadAndSel[3] as String?,
+            canUndo = toolExtra.third.first,
+            canRedo = toolExtra.third.second,
+            searchQuery = searchList[0] as String,
+            isSearching = searchList[1] as Boolean,
+            searchResults = searchList[2] as List<PdfSearchResult>,
+            activeSearchIndex = searchList[3] as Int,
+            syncStatus = syncStatus
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = ReaderUiState()
+    )
+
+    init {
+        syncCoordinator.setActiveOpenDocument(userId, docId)
+        loadDocument()
+    }
+
+    private fun loadDocument() {
+        viewModelScope.launch {
+            _isLoadingPdf.value = true
+            _loadError.value = null
+            syncCoordinator.observeDocument(docId).collect { currentDoc ->
+                if (currentDoc == null) {
+                    if (renderSession == null) {
+                        _loadError.value = "Document could not be found in your library."
+                        _isLoadingPdf.value = false
+                    }
+                    return@collect
+                }
+                if (currentDoc.deleted) {
+                    _loadError.value = "This document was deleted."
+                    _isLoadingPdf.value = false
+                    return@collect
+                }
+                if (!initializedFromDoc) {
+                    initializedFromDoc = true
+                    _currentPage.value = currentDoc.lastReadPage.coerceAtLeast(0)
+                    _zoomScale.value = currentDoc.lastZoomScale.coerceIn(1.0f, 5.0f)
+                    _scrollMode.value = currentDoc.scrollMode
+                    _rotationDegrees.value = currentDoc.rotationDegrees
+                }
+                if (renderSession == null) {
+                    val fileResult = syncCoordinator.ensurePdfDownloaded(currentDoc)
+                    fileResult.fold(
+                        onSuccess = { file ->
+                            try {
+                                localPdfFile = file
+                                val (session, engine) = withContext(Dispatchers.IO) {
+                                    PdfRenderSession(file) to PdfTextEngine(file)
+                                }
+                                renderSession = session
+                                textEngine = engine
+                                val safePage = _currentPage.value.coerceIn(0, (session.pageCount - 1).coerceAtLeast(0))
+                                _currentPage.value = safePage
+                                _loadError.value = null
+                                _isLoadingPdf.value = false
+                                _pageNavigationRequest.tryEmit(safePage)
+                                launch {
+                                    _outline.value = engine.extractOutline()
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                _loadError.value = "Unable to open PDF (corrupted or unsupported format): ${e.localizedMessage}"
+                                _isLoadingPdf.value = false
+                            }
+                        },
+                        onFailure = { err ->
+                            _loadError.value = err.localizedMessage ?: "PDF unavailable offline"
+                            _isLoadingPdf.value = false
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryLoad() {
+        renderSession?.close()
+        renderSession = null
+        loadDocument()
+    }
+
+    fun getPageDimension(pageIndex: Int): PdfPageDimension =
+        renderSession?.getPageDimension(pageIndex, _rotationDegrees.value) ?: PdfPageDimension(612, 792)
+
+    suspend fun renderPage(pageIndex: Int, targetWidthPx: Int): Bitmap? =
+        renderSession?.renderPage(pageIndex, targetWidthPx, _rotationDegrees.value)
+
+    fun onPageChanged(pageIndex: Int) {
+        val maxPage = ((renderSession?.pageCount ?: 1) - 1).coerceAtLeast(0)
+        val clamped = pageIndex.coerceIn(0, maxPage)
+        if (_currentPage.value != clamped) {
+            _currentPage.value = clamped
+            persistProgress()
+        }
+    }
+
+    fun jumpToPage(pageIndex: Int) {
+        val maxPage = ((renderSession?.pageCount ?: 1) - 1).coerceAtLeast(0)
+        val clamped = pageIndex.coerceIn(0, maxPage)
+        _currentPage.value = clamped
+        _pageNavigationRequest.tryEmit(clamped)
+        persistProgress()
+    }
+
+    /**
+     * ReadEra-style zoom clamping: 1.0f (fit-to-width) is strictly enforced as the minimum zoom.
+     */
+    fun updateZoomScale(newScale: Float) {
+        val clamped = newScale.coerceIn(1.0f, 5.0f)
+        if (kotlin.math.abs(_zoomScale.value - clamped) > 0.005f) {
+            _zoomScale.value = clamped
+            persistProgress()
+        }
+    }
+
+    fun setFitPreset(preset: FitPreset) {
+        _fitPreset.value = preset
+        if (preset == FitPreset.FIT_WIDTH) {
+            _zoomScale.value = 1.0f
+            persistProgress()
+        }
+    }
+
+    fun toggleScrollMode() {
+        val next = if (_scrollMode.value == ScrollMode.VERTICAL_CONTINUOUS) {
+            ScrollMode.HORIZONTAL_PAGER
+        } else {
+            ScrollMode.VERTICAL_CONTINUOUS
+        }
+        _scrollMode.value = next
+        _pageNavigationRequest.tryEmit(_currentPage.value)
+        persistProgress()
+    }
+
+    fun rotatePages() {
+        _rotationDegrees.value = (_rotationDegrees.value + 90) % 360
+        persistProgress()
+    }
+
+    fun toggleFullscreen() {
+        _isFullscreen.value = !_isFullscreen.value
+    }
+
+    fun setActiveTool(tool: AnnotationTool) {
+        _activeTool.value = tool
+        if (tool != AnnotationTool.READ_PAN) {
+            _textSelection.value = null
+        }
+        if (tool != AnnotationTool.SELECT_MOVE) {
+            _selectedAnnotationId.value = null
+        }
+    }
+
+    fun setPenColor(argb: Long) { _penColorArgb.value = argb }
+    fun setPenWidth(norm: Float) { _penWidthNorm.value = norm.coerceIn(0.0015f, 0.03f) }
+    fun setHighlighterColor(argb: Long) { _highlighterColorArgb.value = argb }
+    fun setHighlighterWidth(norm: Float) { _highlighterWidthNorm.value = norm.coerceIn(0.008f, 0.06f) }
+    fun setHighlighterOpacity(opacity: Float) { _highlighterOpacity.value = opacity.coerceIn(0.15f, 0.85f) }
+    fun setEraserRadius(norm: Float) { _eraserRadiusNorm.value = norm.coerceIn(0.01f, 0.08f) }
+
+    private fun persistProgress() {
+        viewModelScope.launch {
+            syncCoordinator.updateReadingProgress(
+                docId = docId,
+                lastReadPage = _currentPage.value,
+                lastZoomScale = _zoomScale.value,
+                scrollMode = _scrollMode.value,
+                rotationDegrees = _rotationDegrees.value
+            )
+        }
+    }
+
+    // --- Text Selection & Edge-Style Highlighting ---
+
+    fun startWordSelection(pageIndex: Int, normX: Float, normY: Float) {
+        viewModelScope.launch {
+            val engine = textEngine ?: return@launch
+            val pageText = engine.getPageText(pageIndex)
+            val word = pageText.findWordAt(normX, normY)
+            if (word == null) {
+                _textSelection.value = null
+                return@launch
+            }
+            val rects = pageText.buildSelectionRects(word.startCharIndex, word.endCharIndex)
+            val text = pageText.extractTextRange(word.startCharIndex, word.endCharIndex)
+            _textSelection.value = TextSelectionState(
+                pageIndex = pageIndex,
+                startCharIndex = word.startCharIndex,
+                endCharIndex = word.endCharIndex,
+                rects = rects,
+                selectedText = text
+            )
+        }
+    }
+
+    fun updateSelectionHandle(isStartHandle: Boolean, normX: Float, normY: Float) {
+        val current = _textSelection.value ?: return
+        viewModelScope.launch {
+            val engine = textEngine ?: return@launch
+            val pageText = engine.getPageText(current.pageIndex)
+            val targetIdx = pageText.findNearestCharIndex(normX, normY) ?: return@launch
+            val rawStart = if (isStartHandle) targetIdx else current.startCharIndex
+            val rawEnd = if (isStartHandle) current.endCharIndex else targetIdx
+            val lo = minOf(rawStart, rawEnd)
+            val hi = maxOf(rawStart, rawEnd)
+            val rects = pageText.buildSelectionRects(lo, hi)
+            val text = pageText.extractTextRange(lo, hi)
+            if (rects.isNotEmpty()) {
+                _textSelection.value = TextSelectionState(
+                    pageIndex = current.pageIndex,
+                    startCharIndex = lo,
+                    endCharIndex = hi,
+                    rects = rects,
+                    selectedText = text
+                )
+            }
+        }
+    }
+
+    fun clearTextSelection() {
+        _textSelection.value = null
+    }
+
+    fun commitTextMarkup(type: AnnotationType, colorArgb: Long, noteText: String? = null) {
+        val sel = _textSelection.value ?: return
+        if (sel.rects.isEmpty()) return
+        val ann = PdfAnnotation(
+            id = UUID.randomUUID().toString(),
+            documentId = docId,
+            userId = userId,
+            pageIndex = sel.pageIndex,
+            type = type,
+            colorArgb = colorArgb,
+            strokeWidthNorm = 0.0035f,
+            opacity = if (type == AnnotationType.TEXT_HIGHLIGHT) 0.42f else 0.95f,
+            payload = AnnotationPayload(rects = sel.rects),
+            textContent = noteText?.takeIf { it.isNotBlank() },
+            anchorText = sel.selectedText.take(4000),
+            updatedByDeviceId = syncCoordinator.currentDeviceId
+        )
+        _textSelection.value = null
+        pushNewAnnotation(ann)
+    }
+
+    // --- Drawing, Shapes, Notes, Select/Move/Resize, Erase, Undo/Redo ---
+
+    fun addFreehandStroke(
+        pageIndex: Int,
+        points: List<NormPoint>,
+        isHighlighter: Boolean
+    ) {
+        if (points.size < 2) return
+        val simplified = simplifyPoints(points)
+        val ann = PdfAnnotation(
+            id = UUID.randomUUID().toString(),
+            documentId = docId,
+            userId = userId,
+            pageIndex = pageIndex,
+            type = if (isHighlighter) AnnotationType.FREEHAND_HIGHLIGHT else AnnotationType.FREEHAND_PEN,
+            colorArgb = if (isHighlighter) _highlighterColorArgb.value else _penColorArgb.value,
+            strokeWidthNorm = if (isHighlighter) _highlighterWidthNorm.value else _penWidthNorm.value,
+            opacity = if (isHighlighter) _highlighterOpacity.value else 1.0f,
+            payload = AnnotationPayload(points = simplified),
+            updatedByDeviceId = syncCoordinator.currentDeviceId
+        )
+        pushNewAnnotation(ann)
+    }
+
+    fun addShape(
+        pageIndex: Int,
+        shapeType: AnnotationType,
+        start: NormPoint,
+        end: NormPoint
+    ) {
+        val payload = when (shapeType) {
+            AnnotationType.SHAPE_LINE, AnnotationType.SHAPE_ARROW ->
+                AnnotationPayload(start = start, end = end)
+            else -> AnnotationPayload(
+                bounds = NormRect(
+                    left = minOf(start.x, end.x),
+                    top = minOf(start.y, end.y),
+                    right = maxOf(start.x, end.x),
+                    bottom = maxOf(start.y, end.y)
+                )
+            )
+        }
+        val ann = PdfAnnotation(
+            id = UUID.randomUUID().toString(),
+            documentId = docId,
+            userId = userId,
+            pageIndex = pageIndex,
+            type = shapeType,
+            colorArgb = _penColorArgb.value,
+            strokeWidthNorm = _penWidthNorm.value,
+            opacity = 1.0f,
+            payload = payload,
+            updatedByDeviceId = syncCoordinator.currentDeviceId
+        )
+        pushNewAnnotation(ann)
+    }
+
+    fun addNoteAnnotation(
+        pageIndex: Int,
+        isStickyPin: Boolean,
+        normX: Float,
+        normY: Float,
+        text: String,
+        colorArgb: Long = _highlighterColorArgb.value
+    ) {
+        if (text.isBlank()) return
+        val w = if (isStickyPin) 0.045f else 0.28f
+        val h = if (isStickyPin) 0.045f else 0.08f
+        val left = (normX - w / 2f).coerceIn(0f, 1f - w)
+        val top = (normY - h / 2f).coerceIn(0f, 1f - h)
+        val ann = PdfAnnotation(
+            id = UUID.randomUUID().toString(),
+            documentId = docId,
+            userId = userId,
+            pageIndex = pageIndex,
+            type = if (isStickyPin) AnnotationType.STICKY_NOTE else AnnotationType.TEXT_NOTE,
+            colorArgb = colorArgb,
+            strokeWidthNorm = 0.003f,
+            opacity = 1.0f,
+            payload = AnnotationPayload(bounds = NormRect(left, top, left + w, top + h)),
+            textContent = text.trim(),
+            updatedByDeviceId = syncCoordinator.currentDeviceId
+        )
+        pushNewAnnotation(ann)
+    }
+
+    fun eraseAt(pageIndex: Int, normX: Float, normY: Float) {
+        val radius = _eraserRadiusNorm.value
+        val candidates = uiState.value.annotations.filter {
+            it.pageIndex == pageIndex && !it.deleted && !pendingErasedIds.contains(it.id)
+        }
+        val hit = candidates.firstOrNull { ann -> annotationHitTest(ann, normX, normY, radius) }
+        if (hit != null) {
+            pendingErasedIds.add(hit.id)
+            deleteAnnotationWithUndo(hit)
+        }
+    }
+
+    fun selectAnnotationAt(pageIndex: Int, normX: Float, normY: Float): PdfAnnotation? {
+        val candidates = uiState.value.annotations.filter { it.pageIndex == pageIndex && !it.deleted }
+        val hit = candidates.lastOrNull { ann -> annotationHitTest(ann, normX, normY, 0.025f) }
+        _selectedAnnotationId.value = hit?.id
+        return hit
+    }
+
+    fun clearSelectedAnnotation() {
+        _selectedAnnotationId.value = null
+    }
+
+    fun moveAnnotation(before: PdfAnnotation, dx: Float, dy: Float) {
+        val moved = before.copy(payload = before.payload.translated(dx, dy))
+        updateAnnotationWithUndo(before, moved)
+    }
+
+    fun resizeAnnotation(before: PdfAnnotation, newBounds: NormRect) {
+        val resized = before.copy(payload = before.payload.resized(newBounds))
+        updateAnnotationWithUndo(before, resized)
+    }
+
+    fun updateAnnotationStyleOrText(
+        before: PdfAnnotation,
+        colorArgb: Long = before.colorArgb,
+        textContent: String? = before.textContent
+    ) {
+        val updated = before.copy(colorArgb = colorArgb, textContent = textContent)
+        updateAnnotationWithUndo(before, updated)
+    }
+
+    fun deleteSelectedAnnotation() {
+        val id = _selectedAnnotationId.value ?: return
+        val ann = uiState.value.annotations.firstOrNull { it.id == id } ?: return
+        _selectedAnnotationId.value = null
+        deleteAnnotationWithUndo(ann)
+    }
+
+    fun deleteAnnotationDirect(ann: PdfAnnotation) {
+        if (_selectedAnnotationId.value == ann.id) _selectedAnnotationId.value = null
+        deleteAnnotationWithUndo(ann)
+    }
+
+    private fun pushNewAnnotation(ann: PdfAnnotation) {
+        undoStack.addLast(ReaderCommand.Created(ann))
+        redoStack.clear()
+        refreshUndoFlags()
+        viewModelScope.launch {
+            syncCoordinator.saveAnnotation(ann)
+        }
+    }
+
+    private fun updateAnnotationWithUndo(before: PdfAnnotation, after: PdfAnnotation) {
+        undoStack.addLast(ReaderCommand.Modified(before, after))
+        redoStack.clear()
+        refreshUndoFlags()
+        viewModelScope.launch {
+            syncCoordinator.saveAnnotation(after)
+        }
+    }
+
+    private fun deleteAnnotationWithUndo(ann: PdfAnnotation) {
+        undoStack.addLast(ReaderCommand.Deleted(ann))
+        redoStack.clear()
+        refreshUndoFlags()
+        viewModelScope.launch {
+            syncCoordinator.deleteAnnotation(ann)
+        }
+    }
+
+    fun undo() {
+        val cmd = undoStack.removeLastOrNull() ?: return
+        redoStack.addLast(cmd)
+        refreshUndoFlags()
+        viewModelScope.launch {
+            when (cmd) {
+                is ReaderCommand.Created -> {
+                    pendingErasedIds.add(cmd.annotation.id)
+                    syncCoordinator.deleteAnnotation(cmd.annotation)
+                }
+                is ReaderCommand.Modified -> syncCoordinator.saveAnnotation(cmd.before)
+                is ReaderCommand.Deleted -> {
+                    pendingErasedIds.remove(cmd.snapshot.id)
+                    syncCoordinator.saveAnnotation(cmd.snapshot)
+                }
+            }
+        }
+    }
+
+    fun redo() {
+        val cmd = redoStack.removeLastOrNull() ?: return
+        undoStack.addLast(cmd)
+        refreshUndoFlags()
+        viewModelScope.launch {
+            when (cmd) {
+                is ReaderCommand.Created -> {
+                    pendingErasedIds.remove(cmd.annotation.id)
+                    syncCoordinator.saveAnnotation(cmd.annotation)
+                }
+                is ReaderCommand.Modified -> syncCoordinator.saveAnnotation(cmd.after)
+                is ReaderCommand.Deleted -> {
+                    pendingErasedIds.add(cmd.snapshot.id)
+                    syncCoordinator.deleteAnnotation(cmd.snapshot)
+                }
+            }
+        }
+    }
+
+    private fun refreshUndoFlags() {
+        _undoRedoFlags.value = undoStack.isNotEmpty() to redoStack.isNotEmpty()
+    }
+
+    // --- Bookmarks & Search ---
+
+    fun toggleBookmarkForCurrentPage(labelInput: String? = null) {
+        val page = _currentPage.value
+        val existing = uiState.value.bookmarks.firstOrNull { it.pageIndex == page }
+        viewModelScope.launch {
+            if (existing != null && labelInput == null) {
+                syncCoordinator.deleteBookmark(existing)
+                _events.emit("Removed bookmark on page ${page + 1}")
+            } else {
+                val bm = existing?.copy(label = labelInput?.trim().orEmpty().ifBlank { existing.label })
+                    ?: Bookmark(
+                        id = UUID.randomUUID().toString(),
+                        documentId = docId,
+                        userId = userId,
+                        pageIndex = page,
+                        label = labelInput?.trim().orEmpty().ifBlank { "Page ${page + 1}" },
+                        updatedByDeviceId = syncCoordinator.currentDeviceId
+                    )
+                syncCoordinator.saveBookmark(bm)
+                _events.emit("Bookmarked page ${page + 1}")
+            }
+        }
+    }
+
+    fun addOrEditBookmark(pageIndex: Int, label: String) {
+        viewModelScope.launch {
+            val existing = uiState.value.bookmarks.firstOrNull { it.pageIndex == pageIndex }
+            val bm = existing?.copy(label = label.trim().ifBlank { "Page ${pageIndex + 1}" })
+                ?: Bookmark(
+                    id = UUID.randomUUID().toString(),
+                    documentId = docId,
+                    userId = userId,
+                    pageIndex = pageIndex,
+                    label = label.trim().ifBlank { "Page ${pageIndex + 1}" },
+                    updatedByDeviceId = syncCoordinator.currentDeviceId
+                )
+            syncCoordinator.saveBookmark(bm)
+        }
+    }
+
+    fun deleteBookmark(bm: Bookmark) {
+        viewModelScope.launch {
+            syncCoordinator.deleteBookmark(bm)
+        }
+    }
+
+    fun searchText(query: String) {
+        _searchQuery.value = query
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            _isSearching.value = false
+            _searchResults.value = emptyList()
+            _activeSearchIndex.value = 0
+            return
+        }
+        searchJob = viewModelScope.launch {
+            _isSearching.value = true
+            val results = textEngine?.searchDocument(query).orEmpty()
+            _searchResults.value = results
+            _activeSearchIndex.value = 0
+            _isSearching.value = false
+            results.firstOrNull()?.let { jumpToPage(it.pageIndex) }
+        }
+    }
+
+    fun stepSearchMatch(delta: Int) {
+        val res = _searchResults.value
+        if (res.isEmpty()) return
+        val next = (_activeSearchIndex.value + delta + res.size) % res.size
+        _activeSearchIndex.value = next
+        jumpToPage(res[next].pageIndex)
+    }
+
+    fun syncNow() {
+        viewModelScope.launch {
+            syncCoordinator.syncNow(userId).onFailure { err ->
+                _events.emit(err.localizedMessage ?: "Sync failed")
+            }
+        }
+    }
+
+    fun exportAnnotatedPdf(onComplete: (Result<File>) -> Unit) {
+        val file = localPdfFile ?: return
+        val title = uiState.value.document?.title ?: "ScholarInk"
+        val byPage = uiState.value.annotations.groupBy { it.pageIndex }
+        viewModelScope.launch {
+            val res = pdfManager.exportFlattenedPdf(file, title, byPage)
+            onComplete(res)
+        }
+    }
+
+    private fun annotationHitTest(ann: PdfAnnotation, nx: Float, ny: Float, tolerance: Float): Boolean {
+        if (ann.payload.rects.any { it.contains(nx, ny, padding = tolerance) }) return true
+        val bounds = ann.payload.boundingBox()
+        if (ann.payload.points.isNotEmpty()) {
+            return ann.payload.points.any { pt ->
+                val dx = pt.x - nx
+                val dy = pt.y - ny
+                (dx * dx + dy * dy) <= tolerance * tolerance
+            }
+        }
+        val s = ann.payload.start
+        val e = ann.payload.end
+        if (s != null && e != null) {
+            return distancePointToSegment(nx, ny, s.x, s.y, e.x, e.y) <= tolerance
+        }
+        return bounds.contains(nx, ny, padding = tolerance)
+    }
+
+    private fun distancePointToSegment(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 1e-6f) return kotlin.math.hypot(px - x1, py - y1)
+        val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+        val projX = x1 + t * dx
+        val projY = y1 + t * dy
+        return kotlin.math.hypot(px - projX, py - projY)
+    }
+
+    private fun simplifyPoints(points: List<NormPoint>): List<NormPoint> {
+        if (points.size <= 3) return points
+        val out = mutableListOf(points.first())
+        for (i in 1 until points.lastIndex) {
+            val prev = out.last()
+            val cur = points[i]
+            val dist = kotlin.math.hypot(cur.x - prev.x, cur.y - prev.y)
+            if (dist >= 0.0022f) {
+                out.add(cur)
+            }
+        }
+        out.add(points.last())
+        return out
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        syncCoordinator.setActiveOpenDocument(userId, null)
+        renderSession?.close()
+        renderSession = null
+    }
+}
