@@ -29,6 +29,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -115,6 +116,19 @@ fun PdfPageSurface(
     val liveStrokePoints = remember { mutableStateListOf<NormPoint>() }
     var liveShapeStart by remember { mutableStateOf<NormPoint?>(null) }
     var liveShapeEnd by remember { mutableStateOf<NormPoint?>(null) }
+
+    val currentAnnotations by rememberUpdatedState(annotations)
+    val currentOnTapPage by rememberUpdatedState(onTapPage)
+    val currentOnDoubleTapPage by rememberUpdatedState(onDoubleTapPage)
+    val currentOnLongPressText by rememberUpdatedState(onLongPressText)
+    val currentOnCommitFreehand by rememberUpdatedState(onCommitFreehand)
+    val currentOnCommitShape by rememberUpdatedState(onCommitShape)
+    val currentOnTapPlaceNote by rememberUpdatedState(onTapPlaceNote)
+    val currentOnTapExistingAnnotation by rememberUpdatedState(onTapExistingAnnotation)
+    val currentOnSelectAnnotationAt by rememberUpdatedState(onSelectAnnotationAt)
+    val currentOnMoveAnnotation by rememberUpdatedState(onMoveAnnotation)
+    val currentOnResizeAnnotation by rememberUpdatedState(onResizeAnnotation)
+    val currentOnEraseAt by rememberUpdatedState(onEraseAt)
 
     Box(
         modifier = modifier
@@ -282,30 +296,30 @@ fun PdfPageSurface(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(pageIndex, rotationDegrees, annotations) {
+                        .pointerInput(pageIndex, rotationDegrees) {
                             detectTapGestures(
                                 onTap = { offset ->
                                     val sx = (offset.x / size.width).coerceIn(0f, 1f)
                                     val sy = (offset.y / size.height).coerceIn(0f, 1f)
                                     val unrot = unrotateNormalizedPoint(NormPoint(sx, sy), rotationDegrees)
-                                    val hitAnn = annotations.lastOrNull { ann ->
+                                    val hitAnn = currentAnnotations.lastOrNull { ann ->
                                         !ann.deleted && (
                                             ann.payload.rects.any { it.contains(unrot.x, unrot.y, 0.015f) } ||
                                                 ann.payload.boundingBox().contains(unrot.x, unrot.y, 0.015f)
                                             )
                                     }
                                     if (hitAnn != null) {
-                                        onTapExistingAnnotation(hitAnn)
+                                        currentOnTapExistingAnnotation(hitAnn)
                                     } else {
-                                        onTapPage()
+                                        currentOnTapPage()
                                     }
                                 },
-                                onDoubleTap = { onDoubleTapPage() },
+                                onDoubleTap = { currentOnDoubleTapPage() },
                                 onLongPress = { offset ->
                                     val sx = (offset.x / size.width).coerceIn(0f, 1f)
                                     val sy = (offset.y / size.height).coerceIn(0f, 1f)
                                     val unrot = unrotateNormalizedPoint(NormPoint(sx, sy), rotationDegrees)
-                                    onLongPressText(unrot.x, unrot.y)
+                                    currentOnLongPressText(unrot.x, unrot.y)
                                 }
                             )
                         }
@@ -368,7 +382,7 @@ fun PdfPageSurface(
                                 }
 
                                 if (liveStrokePoints.size >= 2) {
-                                    onCommitFreehand(liveStrokePoints.toList(), isHigh)
+                                    currentOnCommitFreehand(liveStrokePoints.toList(), isHigh)
                                 }
                                 liveStrokePoints.clear()
                             }
@@ -420,7 +434,7 @@ fun PdfPageSurface(
                                 val s = liveShapeStart
                                 val e = liveShapeEnd
                                 if (s != null && e != null && kotlin.math.hypot(e.x - s.x, e.y - s.y) > 0.015f) {
-                                    onCommitShape(shapeType, s, e)
+                                    currentOnCommitShape(shapeType, s, e)
                                 }
                                 liveShapeStart = null
                                 liveShapeEnd = null
@@ -443,7 +457,7 @@ fun PdfPageSurface(
                                     ),
                                     rotationDegrees
                                 )
-                                onEraseAt(pt.x, pt.y)
+                                currentOnEraseAt(pt.x, pt.y)
                                 down.consume()
                                 while (true) {
                                     val event = awaitPointerEvent()
@@ -459,7 +473,7 @@ fun PdfPageSurface(
                                         ),
                                         rotationDegrees
                                     )
-                                    onEraseAt(movePt.x, movePt.y)
+                                    currentOnEraseAt(movePt.x, movePt.y)
                                     ch.consume()
                                 }
                             }
@@ -481,7 +495,7 @@ fun PdfPageSurface(
                                     ),
                                     rotationDegrees
                                 )
-                                onTapPlaceNote(isSticky, pt.x, pt.y)
+                                currentOnTapPlaceNote(isSticky, pt.x, pt.y)
                             }
                         }
                 )
@@ -491,7 +505,7 @@ fun PdfPageSurface(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(pageIndex, rotationDegrees, annotations) {
+                        .pointerInput(pageIndex, rotationDegrees) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 val downUnrot = unrotateNormalizedPoint(
@@ -501,7 +515,7 @@ fun PdfPageSurface(
                                     ),
                                     rotationDegrees
                                 )
-                                val selected = onSelectAnnotationAt(downUnrot.x, downUnrot.y)
+                                val selected = currentOnSelectAnnotationAt(downUnrot.x, downUnrot.y)
                                 down.consume()
                                 if (selected != null) {
                                     val origBox = selected.payload.boundingBox()
@@ -536,9 +550,9 @@ fun PdfPageSurface(
                                         if (nearBottomRight) {
                                             val newR = (origBox.right + totalDx).coerceIn(origBox.left + 0.03f, 1f)
                                             val newB = (origBox.bottom + totalDy).coerceIn(origBox.top + 0.02f, 1f)
-                                            onResizeAnnotation(selected, origBox.copy(right = newR, bottom = newB))
+                                            currentOnResizeAnnotation(selected, origBox.copy(right = newR, bottom = newB))
                                         } else {
-                                            onMoveAnnotation(selected, totalDx, totalDy)
+                                            currentOnMoveAnnotation(selected, totalDx, totalDy)
                                         }
                                     }
                                 }

@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DriveFileMove
@@ -129,6 +130,7 @@ fun LibraryScreen(
     var movingDoc by remember { mutableStateOf<PdfDoc?>(null) }
     var deletingDoc by remember { mutableStateOf<PdfDoc?>(null) }
     var deletingFolder by remember { mutableStateOf<Folder?>(null) }
+    var pendingDriveUploadDoc by remember { mutableStateOf<PdfDoc?>(null) }
 
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -145,13 +147,21 @@ fun LibraryScreen(
         if (result.resultCode == Activity.RESULT_OK && activity != null) {
             if (driveAuthHelper.handleConsentResult(activity, result.data)) {
                 onDriveAuthorized()
-                scope.launch { snackbarHostState.showSnackbar("Google Drive App Folder connected") }
+                val pending = pendingDriveUploadDoc
+                pendingDriveUploadDoc = null
+                if (pending != null) {
+                    viewModel.uploadDocumentToDrive(pending)
+                } else {
+                    scope.launch { snackbarHostState.showSnackbar("Google Drive App Folder connected") }
+                }
             } else {
+                pendingDriveUploadDoc = null
                 scope.launch {
                     snackbarHostState.showSnackbar("Google Drive authorization did not return a token. Notes still sync automatically.")
                 }
             }
         } else {
+            pendingDriveUploadDoc = null
             scope.launch {
                 snackbarHostState.showSnackbar(
                     "Google Drive access cancelled or blocked (if Error 403, add your Google account to OAuth Test Users). Notes still sync."
@@ -163,6 +173,27 @@ fun LibraryScreen(
     LaunchedEffect(Unit) {
         viewModel.events.collect { msg ->
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.driveAuthRequests.collect { doc ->
+            val activity = context as? Activity ?: return@collect
+            pendingDriveUploadDoc = doc
+            driveAuthHelper.requestInteractiveAuthorization(activity) { req ->
+                driveConsentLauncher.launch(req)
+            }.onSuccess { token ->
+                if (!token.isNullOrBlank()) {
+                    onDriveAuthorized()
+                    pendingDriveUploadDoc = null
+                    viewModel.uploadDocumentToDrive(doc)
+                }
+            }.onFailure { err ->
+                pendingDriveUploadDoc = null
+                snackbarHostState.showSnackbar(
+                    "Google Drive error: ${err.localizedMessage ?: "Check OAuth consent configuration"}"
+                )
+            }
         }
     }
 
@@ -468,6 +499,7 @@ fun LibraryScreen(
                             onClick = {
                                 viewModel.openDocument(doc, onReadyToOpen = onOpenDocument)
                             },
+                            onUploadToDrive = { viewModel.uploadDocumentToDrive(doc) },
                             onRename = { renamingDoc = doc },
                             onMove = { movingDoc = doc },
                             onShare = {
@@ -683,6 +715,7 @@ private fun DocumentCard(
     annotationCount: Int,
     isDownloading: Boolean,
     onClick: () -> Unit,
+    onUploadToDrive: () -> Unit,
     onRename: () -> Unit,
     onMove: () -> Unit,
     onShare: () -> Unit,
@@ -732,6 +765,10 @@ private fun DocumentCard(
                     )
                 }
 
+                val canUploadToDrive = doc.driveFileId.isNullOrBlank() &&
+                    !doc.localFilePath.isNullOrBlank() &&
+                    doc.downloadState != DownloadState.UPLOADING
+
                 // Cloud / Local status badge
                 Surface(
                     shape = RoundedCornerShape(50),
@@ -739,6 +776,14 @@ private fun DocumentCard(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .then(
+                            if (canUploadToDrive) {
+                                Modifier.clickable(onClick = onUploadToDrive)
+                            } else {
+                                Modifier
+                            }
+                        )
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
@@ -750,6 +795,10 @@ private fun DocumentCard(
                                 CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
                                 Text("Loading", style = MaterialTheme.typography.labelSmall)
                             }
+                            doc.downloadState == DownloadState.UPLOADING -> {
+                                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
+                                Text("Uploading", style = MaterialTheme.typography.labelSmall)
+                            }
                             doc.localFilePath.isNullOrBlank() && !doc.driveFileId.isNullOrBlank() -> {
                                 Icon(Icons.Filled.CloudDownload, "Cloud only", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
                                 Text("Cloud", style = MaterialTheme.typography.labelSmall)
@@ -759,7 +808,7 @@ private fun DocumentCard(
                                 Text("Synced", style = MaterialTheme.typography.labelSmall)
                             }
                             else -> {
-                                Icon(Icons.Filled.Upload, "Local pending upload", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.tertiary)
+                                Icon(Icons.Filled.Upload, "Tap to upload to Google Drive", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.tertiary)
                                 Text("Local", style = MaterialTheme.typography.labelSmall)
                             }
                         }
@@ -797,6 +846,15 @@ private fun DocumentCard(
                         Icon(Icons.Filled.MoreVert, "Document actions", modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                        if (doc.driveFileId.isNullOrBlank() && !doc.localFilePath.isNullOrBlank()) {
+                            DropdownMenuItem(
+                                text = { Text("Upload to Google Drive") },
+                                leadingIcon = { Icon(Icons.Filled.CloudUpload, null) },
+                                enabled = doc.downloadState != DownloadState.UPLOADING,
+                                onClick = { menuExpanded = false; onUploadToDrive() },
+                                modifier = Modifier.testTag("doc_upload_drive_${doc.id}")
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Rename") },
                             leadingIcon = { Icon(Icons.Filled.Edit, null) },

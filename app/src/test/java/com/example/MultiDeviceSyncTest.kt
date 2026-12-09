@@ -10,15 +10,19 @@ import com.example.data.local.ScholarDatabase
 import com.example.data.local.SyncEntityType
 import com.example.data.remote.CloudFileStorageProvider
 import com.example.data.remote.CloudSyncRemoteDataSource
+import com.example.data.remote.DriveAuthRequiredException
+import com.example.data.remote.GoogleDriveAppFolderProvider
 import com.example.data.sync.AnnotationMergeOutcome
 import com.example.data.sync.ConflictResolver
 import com.example.data.sync.ConnectivityObserver
 import com.example.data.sync.ImportPdfOutcome
 import com.example.data.sync.SyncCoordinator
 import com.example.model.AnnotationPayload
+import com.example.model.AnnotationTool
 import com.example.model.AnnotationType
 import com.example.model.Bookmark
 import com.example.model.ConnectedDevice
+import com.example.model.DownloadState
 import com.example.model.Folder
 import com.example.model.NormPoint
 import com.example.model.NormRect
@@ -27,13 +31,20 @@ import com.example.model.PdfDoc
 import com.example.model.ReadingPreferences
 import com.example.model.ScrollMode
 import com.example.model.SyncPhase
+import com.example.pdf.PdfDocumentManager
 import com.example.pdf.rotateNormalizedPoint
 import com.example.pdf.unrotateNormalizedPoint
+import com.example.viewmodel.ReaderViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -564,6 +575,111 @@ class MultiDeviceSyncTest {
         assertEquals("Biology", docB.title)
         assertNotNull(docB.driveFileId)
         assertEquals("Page 18 note", syncB.observeAnnotations(userId, doc.id).first().single().textContent)
+    }
+
+    @Test
+    fun `scenario 15 - Drive multipart upload body sets content types without duplicate header exception`() {
+        val provider = GoogleDriveAppFolderProvider(accessTokenProvider = { "test_token" })
+        val pdfFile = writeSamplePdfFile(tempDirA, "multipart_test.pdf", "Multipart content")
+        val body = provider.buildMultipartUploadBody(
+            localFile = pdfFile,
+            remoteName = "doc1_multipart.pdf",
+            contentHash = "sha256_abc123",
+            isPatch = false
+        )
+        assertEquals("multipart/related", "${body.type.type}/${body.type.subtype}")
+        assertEquals(2, body.parts.size)
+        assertEquals("application", body.part(0).body.contentType()?.type)
+        assertEquals("json", body.part(0).body.contentType()?.subtype)
+        assertEquals("application", body.part(1).body.contentType()?.type)
+        assertEquals("pdf", body.part(1).body.contentType()?.subtype)
+    }
+
+    @Test
+    fun `scenario 16 - Manual uploadDocumentToDrive uploads local-only PDF and handles unauthorized Drive`() = runBlocking {
+        cloudDrive.authorized = false
+        val syncA = createCoordinator(dbA, tempDirA)
+        val pdfA = writeSamplePdfFile(tempDirA, "manual_upload.pdf", "Manual Drive Upload")
+        val doc = (syncA.registerImportedPdf(
+            userId, "Manual Upload", "sha256_manual_upload_1234", pdfA.length(), 15, pdfA, null, null
+        ) as ImportPdfOutcome.Imported).document
+
+        val unauthResult = syncA.uploadDocumentToDrive(doc.id)
+        assertTrue(unauthResult.isFailure)
+        assertTrue(unauthResult.exceptionOrNull() is DriveAuthRequiredException)
+
+        cloudDrive.authorized = true
+        val okResult = syncA.uploadDocumentToDrive(doc.id)
+        assertTrue(okResult.isSuccess)
+        val updated = syncA.observeDocument(doc.id).first()!!
+        assertNotNull(updated.driveFileId)
+        assertEquals(DownloadState.UPLOADED, updated.downloadState)
+        assertFalse(dbA.syncOutboxDao().hasPending(userId, SyncEntityType.DOCUMENT_BINARY, doc.id))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `scenario 17 - Deleting tapped highlight or shape restores READ_PAN so scrolling is never frozen`() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            val syncA = createCoordinator(dbA, tempDirA)
+            val pdfA = writeSamplePdfFile(tempDirA, "scroll_check.pdf", "Scroll Check")
+            val doc = (syncA.registerImportedPdf(
+                userId, "Scroll Check", "sha256_scroll_check_1234", pdfA.length(), 5, pdfA, null, null
+            ) as ImportPdfOutcome.Imported).document
+
+            val highlight = PdfAnnotation(
+                id = "ann_hl_scroll",
+                documentId = doc.id,
+                userId = userId,
+                pageIndex = 0,
+                type = AnnotationType.TEXT_HIGHLIGHT,
+                colorArgb = 0xFFFDE047L,
+                strokeWidthNorm = 0.0035f,
+                opacity = 0.42f,
+                payload = AnnotationPayload(rects = listOf(NormRect(0.1f, 0.2f, 0.5f, 0.25f))),
+                updatedByDeviceId = "device_a"
+            )
+            val shape = PdfAnnotation(
+                id = "ann_rect_scroll",
+                documentId = doc.id,
+                userId = userId,
+                pageIndex = 0,
+                type = AnnotationType.SHAPE_RECT,
+                colorArgb = 0xFF1E293BL,
+                strokeWidthNorm = 0.004f,
+                opacity = 1.0f,
+                payload = AnnotationPayload(bounds = NormRect(0.2f, 0.3f, 0.6f, 0.5f)),
+                updatedByDeviceId = "device_a"
+            )
+            syncA.saveAnnotation(highlight)
+            syncA.saveAnnotation(shape)
+
+            val vm = ReaderViewModel(
+                userId = userId,
+                docId = doc.id,
+                syncCoordinator = syncA,
+                pdfManager = PdfDocumentManager(context)
+            )
+            vm.uiState.first { it.annotations.size == 2 }
+
+            // Tapping highlight stays in READ_PAN and deleting it keeps READ_PAN
+            vm.selectAnnotationFromReader(highlight)
+            assertEquals(AnnotationTool.READ_PAN, vm.uiState.first().activeTool)
+            assertEquals(highlight.id, vm.uiState.first().selectedAnnotationId)
+            vm.deleteSelectedAnnotation()
+            val afterHlDelete = vm.uiState.first { it.selectedAnnotationId == null }
+            assertEquals(AnnotationTool.READ_PAN, afterHlDelete.activeTool)
+
+            // Tapping shape from READ_PAN enters SELECT_MOVE temporarily, and deleting restores READ_PAN
+            vm.selectAnnotationFromReader(shape)
+            assertEquals(AnnotationTool.SELECT_MOVE, vm.uiState.first { it.activeTool == AnnotationTool.SELECT_MOVE }.activeTool)
+            vm.deleteSelectedAnnotation()
+            val afterShapeDelete = vm.uiState.first { it.selectedAnnotationId == null && it.activeTool == AnnotationTool.READ_PAN }
+            assertEquals(AnnotationTool.READ_PAN, afterShapeDelete.activeTool)
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }
 

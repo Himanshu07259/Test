@@ -627,6 +627,82 @@ class SyncCoordinator(
         return downloadPdfFromDrive(doc, driveId)
     }
 
+    suspend fun uploadDocumentToDrive(docId: String): Result<Unit> = syncMutex.withLock {
+        val doc = documentDao.getById(docId)?.toDomain()
+            ?: return Result.failure(IllegalStateException("Document not found."))
+        if (doc.deleted) {
+            return Result.failure(IllegalStateException("Document has been deleted."))
+        }
+        if (!doc.driveFileId.isNullOrBlank()) {
+            return Result.success(Unit)
+        }
+        val net = connectivityObserver.readCurrentState()
+        if (!net.isOnline) {
+            _syncPhase.value = SyncPhase.OFFLINE
+            return Result.failure(IllegalStateException("Device is offline. Connect to internet to upload to Google Drive."))
+        }
+        val authorized = fileStorage.isAuthorized()
+        _driveAuthorized.value = authorized
+        if (!authorized) {
+            return Result.failure(DriveAuthRequiredException("Connect Google Drive first to upload this PDF."))
+        }
+        val localPath = doc.localFilePath
+        val localFile = localPath?.let { File(it) }
+        if (localFile == null || !localFile.exists() || localFile.length() <= 0L) {
+            return Result.failure(IllegalStateException("Local PDF file is missing on this device."))
+        }
+
+        _syncPhase.value = SyncPhase.SYNCING
+        _lastError.value = null
+        documentDao.upsert(doc.copy(downloadState = DownloadState.UPLOADING).toEntity())
+
+        val uploadResult = fileStorage.uploadPdf(
+            localFile = localFile,
+            remoteName = "${doc.id}_${doc.title}.pdf",
+            contentHash = doc.contentHash,
+            existingRemoteFileId = doc.driveFileId
+        )
+        return uploadResult.fold(
+            onSuccess = { driveId ->
+                val latest = documentDao.getById(doc.id)?.toDomain() ?: doc
+                val updated = latest.copy(
+                    driveFileId = driveId,
+                    downloadState = DownloadState.UPLOADED,
+                    version = maxOf(latest.version, doc.version) + 1L,
+                    updatedAtClientMs = System.currentTimeMillis(),
+                    updatedByDeviceId = currentDeviceId
+                )
+                documentDao.upsert(updated.toEntity())
+                outboxDao.deleteForEntity(doc.userId, SyncEntityType.DOCUMENT_BINARY, doc.id)
+                val metaResult = remote.upsertDocument(updated)
+                if (metaResult.isFailure) {
+                    enqueueOutbox(doc.userId, SyncEntityType.DOCUMENT, updated.id, updated.id, SyncOperation.UPSERT)
+                    val err = metaResult.exceptionOrNull()
+                    _lastError.value = err?.localizedMessage ?: "Metadata sync failed"
+                    _syncPhase.value = SyncPhase.SYNC_FAILED
+                    Result.failure(err ?: IllegalStateException("Metadata sync failed"))
+                } else {
+                    outboxDao.deleteForEntity(doc.userId, SyncEntityType.DOCUMENT, updated.id)
+                    _lastError.value = null
+                    _lastSyncMs.value = System.currentTimeMillis()
+                    _syncPhase.value = SyncPhase.SYNCED
+                    Result.success(Unit)
+                }
+            },
+            onFailure = { err ->
+                if (err is DriveAuthRequiredException) {
+                    _driveAuthorized.value = false
+                } else {
+                    _lastError.value = err.localizedMessage ?: "Drive upload failed"
+                    _syncPhase.value = SyncPhase.SYNC_FAILED
+                }
+                val latest = documentDao.getById(doc.id)?.toDomain() ?: doc
+                documentDao.upsert(latest.copy(downloadState = DownloadState.LOCAL_ONLY).toEntity())
+                Result.failure(err)
+            }
+        )
+    }
+
     private suspend fun downloadPdfIfPermitted(doc: PdfDoc) {
         val prefs = preferencesDao.get(doc.userId)?.toDomain() ?: ReadingPreferences(doc.userId)
         val net = connectivityObserver.readCurrentState()

@@ -16,6 +16,10 @@ class SyncWorker(
         val uid = Firebase.auth.currentUser?.uid ?: return Result.success()
         val app = applicationContext as? ScholarInkApplication ?: return Result.failure()
         val syncResult = app.container.syncCoordinator.syncNow(uid)
-        return if (syncResult.isSuccess) Result.success() else Result.retry()
+        return when {
+            syncResult.isSuccess -> Result.success()
+            runAttemptCount >= 6 -> Result.failure()
+            else -> Result.retry()
+        }
     }
 }

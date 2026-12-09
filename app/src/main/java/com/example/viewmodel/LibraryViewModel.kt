@@ -3,6 +3,7 @@ package com.example.viewmodel
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.remote.DriveAuthRequiredException
 import com.example.data.sync.ImportPdfOutcome
 import com.example.data.sync.SyncCoordinator
 import com.example.model.ConnectedDevice
@@ -70,6 +71,9 @@ class LibraryViewModel(
 
     private val _events = MutableSharedFlow<String>()
     val events: SharedFlow<String> = _events.asSharedFlow()
+
+    private val _driveAuthRequests = MutableSharedFlow<PdfDoc>(extraBufferCapacity = 1)
+    val driveAuthRequests: SharedFlow<PdfDoc> = _driveAuthRequests.asSharedFlow()
 
     private val annotationCountsFlow = syncCoordinator.observeAllActiveAnnotations(userId)
         .map { list -> list.groupingBy { it.documentId }.eachCount() }
@@ -302,6 +306,24 @@ class LibraryViewModel(
             res.onFailure { err ->
                 _events.emit(err.localizedMessage ?: "Sync paused")
             }
+        }
+    }
+
+    fun uploadDocumentToDrive(doc: PdfDoc) {
+        viewModelScope.launch {
+            _events.emit("Uploading \"${doc.title}\" to Google Drive…")
+            syncCoordinator.uploadDocumentToDrive(doc.id).fold(
+                onSuccess = {
+                    _events.emit("Uploaded \"${doc.title}\" to Google Drive")
+                },
+                onFailure = { err ->
+                    if (err is DriveAuthRequiredException) {
+                        _driveAuthRequests.emit(doc)
+                    } else {
+                        _events.emit(err.localizedMessage ?: "Failed to upload PDF to Google Drive")
+                    }
+                }
+            )
         }
     }
 

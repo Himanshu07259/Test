@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -18,14 +21,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -38,6 +44,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CloseFullscreen
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.MenuBook
@@ -67,6 +74,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -75,6 +83,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,12 +95,19 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.AnnotationTool
 import com.example.model.AnnotationType
@@ -145,6 +161,35 @@ fun ReaderScreen(
         state.bookmarks.any { it.pageIndex == state.currentPage && !it.deleted }
     }
 
+    val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Hide Android system status & navigation bars in the PDF reader and restore them on exit
+    DisposableEffect(view, lifecycleOwner) {
+        val window = view.context.findActivity()?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        fun enterImmersiveMode() {
+            controller?.apply {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        enterImmersiveMode()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                enterImmersiveMode()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            controller?.apply {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+                show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.events.collect { msg ->
             snackbarHostState.showSnackbar(msg)
@@ -172,10 +217,12 @@ fun ReaderScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             if (!state.isFullscreen && showChromeBars) {
                 TopAppBar(
+                    windowInsets = WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background
                     ),
@@ -306,9 +353,24 @@ fun ReaderScreen(
                                     leadingIcon = { Icon(Icons.Filled.Fullscreen, null) },
                                     onClick = {
                                         showOverflowMenu = false
+                                        showChromeBars = true
                                         viewModel.toggleFullscreen()
                                     }
                                 )
+                                val currentDoc = state.document
+                                if (currentDoc != null &&
+                                    currentDoc.driveFileId.isNullOrBlank() &&
+                                    !currentDoc.localFilePath.isNullOrBlank()
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Upload PDF to Google Drive") },
+                                        leadingIcon = { Icon(Icons.Filled.CloudUpload, null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            viewModel.uploadToDrive()
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Export Annotated PDF") },
                                     leadingIcon = { Icon(Icons.Filled.PictureAsPdf, null) },
@@ -459,11 +521,15 @@ fun ReaderScreen(
                         val viewportW = constraints.maxWidth.toFloat().coerceAtLeast(100f)
                         val viewportH = constraints.maxHeight.toFloat().coerceAtLeast(100f)
 
+                        val currentZoomScale by rememberUpdatedState(state.zoomScale)
+                        val currentActiveTool by rememberUpdatedState(state.activeTool)
+                        val currentScrollMode by rememberUpdatedState(state.scrollMode)
+
                         // Pinch-to-zoom & zoomed pan layer (strictly >= 1.0f fit-to-width minimum)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(state.zoomScale, viewportW, viewportH, state.activeTool) {
+                                .pointerInput(viewportW, viewportH) {
                                     awaitEachGesture {
                                         while (true) {
                                             val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -471,7 +537,7 @@ fun ReaderScreen(
                                             if (pressedCount >= 2) {
                                                 val zoomChange = event.calculateZoom()
                                                 val panChange = event.calculatePan()
-                                                val newZoom = (state.zoomScale * zoomChange).coerceIn(1.0f, 5.0f)
+                                                val newZoom = (currentZoomScale * zoomChange).coerceIn(1.0f, 5.0f)
                                                 viewModel.updateZoomScale(newZoom)
                                                 val maxPanX = (viewportW * (newZoom - 1f)) / 2f
                                                 val maxPanY = (viewportH * (newZoom - 1f)) / 2f
@@ -479,18 +545,18 @@ fun ReaderScreen(
                                                 panOffsetY = (panOffsetY + panChange.y).coerceIn(-maxPanY, maxPanY)
                                                 event.changes.forEach { it.consume() }
                                             } else if (pressedCount == 1 &&
-                                                state.zoomScale > 1.02f &&
-                                                state.activeTool == AnnotationTool.READ_PAN
+                                                currentZoomScale > 1.02f &&
+                                                currentActiveTool == AnnotationTool.READ_PAN
                                             ) {
                                                 val panChange = event.calculatePan()
-                                                val maxPanX = (viewportW * (state.zoomScale - 1f)) / 2f
-                                                val maxPanY = (viewportH * (state.zoomScale - 1f)) / 2f
+                                                val maxPanX = (viewportW * (currentZoomScale - 1f)) / 2f
+                                                val maxPanY = (viewportH * (currentZoomScale - 1f)) / 2f
                                                 val atHorizontalEdge = (panOffsetX <= -maxPanX + 2f && panChange.x < 0f) ||
                                                     (panOffsetX >= maxPanX - 2f && panChange.x > 0f)
                                                 val atVerticalEdge = (panOffsetY <= -maxPanY + 2f && panChange.y < 0f) ||
                                                     (panOffsetY >= maxPanY - 2f && panChange.y > 0f)
                                                 val canPanX = !atHorizontalEdge && kotlin.math.abs(panChange.x) > 0.5f
-                                                val canPanY = state.scrollMode == ScrollMode.HORIZONTAL_PAGER &&
+                                                val canPanY = currentScrollMode == ScrollMode.HORIZONTAL_PAGER &&
                                                     !atVerticalEdge &&
                                                     kotlin.math.abs(panChange.y) > 0.5f
                                                 if (canPanX || (canPanY && kotlin.math.abs(panChange.y) > kotlin.math.abs(panChange.x))) {
@@ -581,9 +647,7 @@ fun ReaderScreen(
                                         ) {
                                             editingNoteAnnotation = ann
                                         } else {
-                                            viewModel.setActiveTool(AnnotationTool.SELECT_MOVE)
-                                            val box = ann.payload.boundingBox()
-                                            viewModel.selectAnnotationAt(pageIndex, box.centerX, box.centerY)
+                                            viewModel.selectAnnotationFromReader(ann)
                                         }
                                     },
                                     onSelectAnnotationAt = { nx, ny ->
@@ -649,7 +713,7 @@ fun ReaderScreen(
                     shadowElevation = 4.dp,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .statusBarsPadding()
+                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.End))
                         .padding(12.dp)
                         .size(44.dp)
                         .testTag("reader_fullscreen_exit")
@@ -691,7 +755,7 @@ fun ReaderScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .navigationBarsPadding()
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -755,7 +819,7 @@ fun ReaderScreen(
                     }
                 }
 
-                if (!state.isFullscreen && showChromeBars && state.pageCount > 0) {
+                if (showChromeBars && state.pageCount > 0) {
                     AnnotationDock(
                         activeTool = state.activeTool,
                         penColorArgb = state.penColorArgb,
@@ -993,4 +1057,10 @@ private fun NoteEditorDialog(
             }
         }
     )
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

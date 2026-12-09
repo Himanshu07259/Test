@@ -3,7 +3,6 @@ package com.example.data.remote
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
@@ -156,28 +155,12 @@ class GoogleDriveAppFolderProvider(
             var targetId = existingRemoteFileId ?: findPdfByHash(contentHash).getOrNull()
 
             fun buildUploadRequest(authHeader: String, patchFileId: String?): Request {
-                val metadataJson = JSONObject().apply {
-                    put("name", remoteName)
-                    put("appProperties", JSONObject().apply {
-                        put("scholarink_hash", contentHash)
-                    })
-                    if (patchFileId == null) {
-                        put("parents", JSONArray().put("appDataFolder"))
-                    }
-                }
-                val metadataBody = metadataJson.toString().toRequestBody("application/json; charset=UTF-8".toMediaType())
-                val pdfBody = localFile.asRequestBody("application/pdf".toMediaTypeOrNull())
-                val multipartBody = MultipartBody.Builder()
-                    .setType("multipart/related".toMediaType())
-                    .addPart(
-                        Headers.headersOf("Content-Type", "application/json; charset=UTF-8"),
-                        metadataBody
-                    )
-                    .addPart(
-                        Headers.headersOf("Content-Type", "application/pdf"),
-                        pdfBody
-                    )
-                    .build()
+                val multipartBody = buildMultipartUploadBody(
+                    localFile = localFile,
+                    remoteName = remoteName,
+                    contentHash = contentHash,
+                    isPatch = patchFileId != null
+                )
 
                 return if (patchFileId != null) {
                     Request.Builder()
@@ -299,5 +282,29 @@ class GoogleDriveAppFolderProvider(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    internal fun buildMultipartUploadBody(
+        localFile: File,
+        remoteName: String,
+        contentHash: String,
+        isPatch: Boolean
+    ): MultipartBody {
+        val metadataJson = JSONObject().apply {
+            put("name", remoteName)
+            put("appProperties", JSONObject().apply {
+                put("scholarink_hash", contentHash)
+            })
+            if (!isPatch) {
+                put("parents", JSONArray().put("appDataFolder"))
+            }
+        }
+        val metadataBody = metadataJson.toString().toRequestBody("application/json; charset=UTF-8".toMediaType())
+        val pdfBody = localFile.asRequestBody("application/pdf".toMediaTypeOrNull())
+        return MultipartBody.Builder()
+            .setType("multipart/related".toMediaType())
+            .addPart(metadataBody)
+            .addPart(pdfBody)
+            .build()
     }
 }

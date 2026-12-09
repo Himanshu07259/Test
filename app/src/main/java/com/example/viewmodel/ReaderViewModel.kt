@@ -136,6 +136,7 @@ class ReaderViewModel(
     val events: SharedFlow<String> = _events.asSharedFlow()
 
     private var initializedFromDoc = false
+    private var autoReturnToReadPanOnClear = false
 
     private val toolConfigFlow = combine(
         _activeTool,
@@ -376,6 +377,7 @@ class ReaderViewModel(
     }
 
     fun setActiveTool(tool: AnnotationTool) {
+        autoReturnToReadPanOnClear = false
         _activeTool.value = tool
         if (tool != AnnotationTool.READ_PAN) {
             _textSelection.value = null
@@ -574,15 +576,37 @@ class ReaderViewModel(
         }
     }
 
+    fun selectAnnotationFromReader(ann: PdfAnnotation) {
+        val isTextMarkup = ann.type == AnnotationType.TEXT_HIGHLIGHT ||
+            ann.type == AnnotationType.TEXT_UNDERLINE ||
+            ann.type == AnnotationType.TEXT_STRIKETHROUGH
+        _selectedAnnotationId.value = ann.id
+        if (isTextMarkup) {
+            // Keep READ_PAN active so tapping/deleting highlights never locks scrolling
+            autoReturnToReadPanOnClear = false
+        } else {
+            autoReturnToReadPanOnClear = (_activeTool.value == AnnotationTool.READ_PAN)
+            _activeTool.value = AnnotationTool.SELECT_MOVE
+        }
+    }
+
     fun selectAnnotationAt(pageIndex: Int, normX: Float, normY: Float): PdfAnnotation? {
         val candidates = uiState.value.annotations.filter { it.pageIndex == pageIndex && !it.deleted }
         val hit = candidates.lastOrNull { ann -> annotationHitTest(ann, normX, normY, 0.025f) }
-        _selectedAnnotationId.value = hit?.id
+        if (hit != null) {
+            _selectedAnnotationId.value = hit.id
+        } else {
+            clearSelectedAnnotation()
+        }
         return hit
     }
 
     fun clearSelectedAnnotation() {
         _selectedAnnotationId.value = null
+        if (autoReturnToReadPanOnClear) {
+            autoReturnToReadPanOnClear = false
+            _activeTool.value = AnnotationTool.READ_PAN
+        }
     }
 
     fun moveAnnotation(before: PdfAnnotation, dx: Float, dy: Float) {
@@ -606,13 +630,17 @@ class ReaderViewModel(
 
     fun deleteSelectedAnnotation() {
         val id = _selectedAnnotationId.value ?: return
-        val ann = uiState.value.annotations.firstOrNull { it.id == id } ?: return
-        _selectedAnnotationId.value = null
-        deleteAnnotationWithUndo(ann)
+        val ann = uiState.value.annotations.firstOrNull { it.id == id }
+        clearSelectedAnnotation()
+        if (ann != null) {
+            deleteAnnotationWithUndo(ann)
+        }
     }
 
     fun deleteAnnotationDirect(ann: PdfAnnotation) {
-        if (_selectedAnnotationId.value == ann.id) _selectedAnnotationId.value = null
+        if (_selectedAnnotationId.value == ann.id) {
+            clearSelectedAnnotation()
+        }
         deleteAnnotationWithUndo(ann)
     }
 
@@ -764,6 +792,16 @@ class ReaderViewModel(
             syncCoordinator.syncNow(userId).onFailure { err ->
                 _events.emit(err.localizedMessage ?: "Sync failed")
             }
+        }
+    }
+
+    fun uploadToDrive() {
+        viewModelScope.launch {
+            _events.emit("Uploading PDF to Google Drive…")
+            syncCoordinator.uploadDocumentToDrive(docId).fold(
+                onSuccess = { _events.emit("Uploaded PDF to Google Drive") },
+                onFailure = { err -> _events.emit(err.localizedMessage ?: "Failed to upload PDF to Google Drive") }
+            )
         }
     }
 
