@@ -27,9 +27,11 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FilterNone
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +40,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -58,12 +61,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.ConnectedDevice
+import com.example.model.DriveStorageQuota
 import com.example.model.ReadingPreferences
 import com.example.model.ScrollMode
 import com.example.model.SyncPhase
 import com.example.model.SyncStatusUi
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SyncStatusPill(
@@ -274,6 +279,19 @@ fun SyncCenterSheet(
                             )
                         }
                     }
+                    if (syncStatus.driveAuthorized) {
+                        val quota = syncStatus.driveStorageQuota
+                        if (quota != null) {
+                            Spacer(Modifier.height(4.dp))
+                            DriveStorageQuotaBar(quota = quota)
+                        } else if (syncStatus.isOnline) {
+                            Text(
+                                text = "Checking Google Drive storage…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
             }
 
@@ -335,6 +353,24 @@ fun SyncCenterSheet(
                 checked = preferences.darkStudyTheme,
                 icon = Icons.Filled.Devices,
                 onCheckedChange = { checked -> onUpdatePreferences { it.copy(darkStudyTheme = checked) } }
+            )
+
+            SettingSwitchRow(
+                title = "Open PDFs in Multiple Windows",
+                subtitle = "Open each PDF in its own window switchable via system Recents",
+                checked = preferences.openMultipleWindows,
+                icon = Icons.Filled.FilterNone,
+                switchModifier = Modifier.testTag("setting_open_multiple_windows"),
+                onCheckedChange = { checked -> onUpdatePreferences { it.copy(openMultipleWindows = checked) } }
+            )
+
+            SettingSwitchRow(
+                title = "Extended Screen On (+10 min)",
+                subtitle = "Keep screen awake for 10 minutes longer than system timeout while reading",
+                checked = preferences.extendedScreenOn,
+                icon = Icons.Filled.Timer,
+                switchModifier = Modifier.testTag("setting_extended_screen_on"),
+                onCheckedChange = { checked -> onUpdatePreferences { it.copy(extendedScreenOn = checked) } }
             )
 
             // Connected Devices
@@ -418,6 +454,7 @@ private fun SettingSwitchRow(
     subtitle: String,
     checked: Boolean,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
+    switchModifier: Modifier = Modifier,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
@@ -432,6 +469,77 @@ private fun SettingSwitchRow(
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = switchModifier
+        )
+    }
+}
+
+@Composable
+fun DriveStorageQuotaBar(
+    quota: DriveStorageQuota,
+    modifier: Modifier = Modifier
+) {
+    val limit = quota.limitBytes
+    val fraction = if (limit != null && limit > 0L) {
+        (quota.usedBytes.toFloat() / limit.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val usedText = formatStorageBytes(quota.usedBytes)
+    val labelText = if (limit != null && limit > 0L) {
+        "$usedText of ${formatStorageBytes(limit)} used"
+    } else {
+        "$usedText used (Unlimited)"
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("drive_storage_bar"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Google Drive Storage",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = labelText,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        LinearProgressIndicator(
+            progress = { fraction },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(3.dp)),
+            color = if (fraction > 0.9f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            trackColor = MaterialTheme.colorScheme.surfaceVariant
+        )
+    }
+}
+
+fun formatStorageBytes(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    val tb = gb * 1024.0
+    return when {
+        safe >= tb -> String.format(Locale.US, "%.2f TB", safe / tb)
+        safe >= gb -> String.format(Locale.US, "%.2f GB", safe / gb)
+        safe >= mb -> String.format(Locale.US, "%.1f MB", safe / mb)
+        safe >= kb -> String.format(Locale.US, "%.0f KB", safe / kb)
+        else -> "$safe B"
     }
 }

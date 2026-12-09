@@ -48,6 +48,7 @@ import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -85,7 +86,9 @@ fun PdfPageSurface(
     onTapPage: () -> Unit,
     onDoubleTapPage: () -> Unit,
     onLongPressText: (Float, Float) -> Unit,
+    onDragStartSelectionHandle: (Boolean) -> Unit = {},
     onUpdateSelectionHandle: (Boolean, Float, Float) -> Unit,
+    onDragEndSelectionHandle: () -> Unit = {},
     onCommitFreehand: (List<NormPoint>, Boolean) -> Unit,
     onCommitShape: (AnnotationType, NormPoint, NormPoint) -> Unit,
     onTapPlaceNote: (Boolean, Float, Float) -> Unit,
@@ -564,27 +567,39 @@ fun PdfPageSurface(
 
         // Draggable Teardrop Handles for Microsoft Edge-style text selection
         if (textSelection != null && textSelection.pageIndex == pageIndex && textSelection.rects.isNotEmpty()) {
-            val firstRect = rotateRect(textSelection.rects.first(), rotationDegrees)
-            val lastRect = rotateRect(textSelection.rects.last(), rotationDegrees)
+            val rawStartRect = textSelection.startHandleRect ?: textSelection.rects.first()
+            val rawEndRect = textSelection.endHandleRect ?: textSelection.rects.last()
+            val startRot = rotateRect(rawStartRect, rotationDegrees)
+            val endRot = rotateRect(rawEndRect, rotationDegrees)
+            val reversed = textSelection.startCharIndex > textSelection.endCharIndex
+            val startXNorm = if (reversed) startRot.right else startRot.left
+            val endXNorm = if (reversed) endRot.left else endRot.right
+
             SelectionHandlePin(
-                xPx = (firstRect.left * pageWidthPx).roundToInt(),
-                yPx = (firstRect.bottom * pageHeightPx).roundToInt(),
-                onDrag = { dxPx, dyPx ->
-                    val curX = (firstRect.left + dxPx / pageWidthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    val curY = (firstRect.bottom + dyPx / pageHeightPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+                xPx = (startXNorm * pageWidthPx).roundToInt(),
+                yPx = (startRot.bottom * pageHeightPx).roundToInt(),
+                tag = "selection_handle_start",
+                onDragStart = { onDragStartSelectionHandle(true) },
+                onDragToPagePx = { pageX, pageY ->
+                    val curX = (pageX / pageWidthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val curY = (pageY / pageHeightPx.coerceAtLeast(1)).coerceIn(0f, 1f)
                     val unrot = unrotateNormalizedPoint(NormPoint(curX, curY), rotationDegrees)
                     onUpdateSelectionHandle(true, unrot.x, unrot.y)
-                }
+                },
+                onDragEnd = onDragEndSelectionHandle
             )
             SelectionHandlePin(
-                xPx = (lastRect.right * pageWidthPx).roundToInt(),
-                yPx = (lastRect.bottom * pageHeightPx).roundToInt(),
-                onDrag = { dxPx, dyPx ->
-                    val curX = (lastRect.right + dxPx / pageWidthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    val curY = (lastRect.bottom + dyPx / pageHeightPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+                xPx = (endXNorm * pageWidthPx).roundToInt(),
+                yPx = (endRot.bottom * pageHeightPx).roundToInt(),
+                tag = "selection_handle_end",
+                onDragStart = { onDragStartSelectionHandle(false) },
+                onDragToPagePx = { pageX, pageY ->
+                    val curX = (pageX / pageWidthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val curY = (pageY / pageHeightPx.coerceAtLeast(1)).coerceIn(0f, 1f)
                     val unrot = unrotateNormalizedPoint(NormPoint(curX, curY), rotationDegrees)
                     onUpdateSelectionHandle(false, unrot.x, unrot.y)
-                }
+                },
+                onDragEnd = onDragEndSelectionHandle
             )
         }
     }
@@ -594,30 +609,51 @@ fun PdfPageSurface(
 private fun SelectionHandlePin(
     xPx: Int,
     yPx: Int,
-    onDrag: (Float, Float) -> Unit
+    tag: String,
+    onDragStart: () -> Unit,
+    onDragToPagePx: (Float, Float) -> Unit,
+    onDragEnd: () -> Unit
 ) {
+    val density = LocalDensity.current
+    val touchSizeDp = 48.dp
+    val touchSizePx = with(density) { touchSizeDp.toPx() }
+    val dotSizeDp = 18.dp
+    val dotHalfPx = with(density) { (dotSizeDp / 2).toPx() }
+
+    val offsetXPx = (xPx - touchSizePx / 2f).roundToInt()
+    val offsetYPx = (yPx - 4f).roundToInt()
+
+    val currentOffsetX by rememberUpdatedState(offsetXPx.toFloat())
+    val currentOffsetY by rememberUpdatedState(offsetYPx.toFloat())
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragToPagePx by rememberUpdatedState(onDragToPagePx)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+
     Box(
         modifier = Modifier
-            .offset { IntOffset(xPx - 20, yPx - 4) }
-            .size(48.dp)
-            .pointerInput(Unit) {
+            .offset { IntOffset(offsetXPx, offsetYPx) }
+            .size(touchSizeDp)
+            .testTag(tag)
+            .pointerInput(tag) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = true)
                     down.consume()
-                    var accX = 0f
-                    var accY = 0f
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!ch.pressed) {
+                    currentOnDragStart()
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!ch.pressed) {
+                                ch.consume()
+                                break
+                            }
+                            val pageX = currentOffsetX + ch.position.x
+                            val pageY = (currentOffsetY + ch.position.y - dotHalfPx).coerceAtLeast(0f)
+                            currentOnDragToPagePx(pageX, pageY)
                             ch.consume()
-                            break
                         }
-                        val delta = ch.position - ch.previousPosition
-                        accX += delta.x
-                        accY += delta.y
-                        onDrag(accX, accY)
-                        ch.consume()
+                    } finally {
+                        currentOnDragEnd()
                     }
                 }
             },
@@ -625,7 +661,7 @@ private fun SelectionHandlePin(
     ) {
         Box(
             modifier = Modifier
-                .size(18.dp)
+                .size(dotSizeDp)
                 .background(Color(0xFF2563EB), CircleShape)
                 .border(2.dp, Color.White, CircleShape)
         )

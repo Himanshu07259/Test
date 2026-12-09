@@ -34,6 +34,10 @@ enum class LibrarySortOption(val label: String) {
 
 enum class LibraryFilterOption(val label: String) {
     ALL("All"),
+    FAVORITES("Favorites"),
+    LOCAL_UNUPLOADED("Local Only"),
+    UNSYNCED("Unsynced"),
+    OTHER_DEVICES("Other Devices"),
     OFFLINE_READY("Offline Ready"),
     CLOUD_ONLY("Cloud Only"),
     ANNOTATED("Annotated")
@@ -46,6 +50,7 @@ data class LibraryUiState(
     val allFolders: List<Folder> = emptyList(),
     val documents: List<PdfDoc> = emptyList(),
     val annotationCounts: Map<String, Int> = emptyMap(),
+    val unsyncedDocIds: Set<String> = emptySet(),
     val searchQuery: String = "",
     val sortOption: LibrarySortOption = LibrarySortOption.LAST_READ,
     val filterOption: LibraryFilterOption = LibraryFilterOption.ALL,
@@ -55,6 +60,11 @@ data class LibraryUiState(
     val isImporting: Boolean = false,
     val openingDocId: String? = null
 )
+
+sealed interface DriveAuthRequest {
+    data class Upload(val doc: PdfDoc) : DriveAuthRequest
+    data class Open(val doc: PdfDoc, val onReadyToOpen: (String) -> Unit) : DriveAuthRequest
+}
 
 class LibraryViewModel(
     private val userId: String,
@@ -72,8 +82,8 @@ class LibraryViewModel(
     private val _events = MutableSharedFlow<String>()
     val events: SharedFlow<String> = _events.asSharedFlow()
 
-    private val _driveAuthRequests = MutableSharedFlow<PdfDoc>(extraBufferCapacity = 1)
-    val driveAuthRequests: SharedFlow<PdfDoc> = _driveAuthRequests.asSharedFlow()
+    private val _driveAuthRequests = MutableSharedFlow<DriveAuthRequest>(extraBufferCapacity = 1)
+    val driveAuthRequests: SharedFlow<DriveAuthRequest> = _driveAuthRequests.asSharedFlow()
 
     private val annotationCountsFlow = syncCoordinator.observeAllActiveAnnotations(userId)
         .map { list -> list.groupingBy { it.documentId }.eachCount() }
@@ -106,7 +116,8 @@ class LibraryViewModel(
         syncCoordinator.syncStatus,
         syncCoordinator.observePreferences(userId),
         syncCoordinator.observeConnectedDevices(userId),
-        filterTupleFlow
+        filterTupleFlow,
+        syncCoordinator.observePendingDocumentIds(userId)
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         val allFolders = arr[0] as List<Folder>
@@ -119,31 +130,56 @@ class LibraryViewModel(
         @Suppress("UNCHECKED_CAST")
         val devices = arr[5] as List<ConnectedDevice>
         val filters = arr[6] as FilterTuple
+        @Suppress("UNCHECKED_CAST")
+        val pendingDocIds = arr[7] as Set<String>
 
         val folderMap = allFolders.associateBy { it.id }
         val breadcrumbs = buildBreadcrumbs(filters.folderId, folderMap)
         val trimmedQ = filters.query.trim()
 
-        val childFolders = if (trimmedQ.isBlank()) {
-            allFolders.filter { it.parentFolderId == filters.folderId }
-        } else {
-            allFolders.filter { it.name.contains(trimmedQ, ignoreCase = true) }
+        val childFolders = when {
+            filters.filter != LibraryFilterOption.ALL -> emptyList()
+            trimmedQ.isBlank() -> allFolders.filter { it.parentFolderId == filters.folderId }
+            else -> allFolders.filter { it.name.contains(trimmedQ, ignoreCase = true) }
         }
+
+        val unsyncedIds = allDocs
+            .filter { doc ->
+                !doc.isRemoteUnuploaded() && (
+                    doc.id in pendingDocIds ||
+                        doc.syncPaused ||
+                        doc.downloadState == DownloadState.SYNC_ERROR
+                    )
+            }
+            .map { it.id }
+            .toSet()
 
         val visibleDocs = allDocs
             .filter { doc ->
                 if (trimmedQ.isBlank()) {
-                    doc.folderId == filters.folderId
+                    if (filters.filter == LibraryFilterOption.ALL ||
+                        filters.filter == LibraryFilterOption.OFFLINE_READY ||
+                        filters.filter == LibraryFilterOption.CLOUD_ONLY ||
+                        filters.filter == LibraryFilterOption.ANNOTATED
+                    ) {
+                        doc.folderId == filters.folderId
+                    } else {
+                        filters.folderId == null || doc.folderId == filters.folderId
+                    }
                 } else {
                     doc.title.contains(trimmedQ, ignoreCase = true)
                 }
             }
             .filter { doc ->
                 when (filters.filter) {
-                    LibraryFilterOption.ALL -> true
+                    LibraryFilterOption.ALL -> !doc.isRemoteUnuploaded()
+                    LibraryFilterOption.FAVORITES -> doc.favorite && !doc.isRemoteUnuploaded()
+                    LibraryFilterOption.LOCAL_UNUPLOADED -> !doc.localFilePath.isNullOrBlank() && doc.driveFileId.isNullOrBlank()
+                    LibraryFilterOption.UNSYNCED -> doc.id in unsyncedIds
+                    LibraryFilterOption.OTHER_DEVICES -> doc.isRemoteUnuploaded()
                     LibraryFilterOption.OFFLINE_READY -> !doc.localFilePath.isNullOrBlank()
                     LibraryFilterOption.CLOUD_ONLY -> doc.localFilePath.isNullOrBlank() && !doc.driveFileId.isNullOrBlank()
-                    LibraryFilterOption.ANNOTATED -> (counts[doc.id] ?: 0) > 0
+                    LibraryFilterOption.ANNOTATED -> (counts[doc.id] ?: 0) > 0 && !doc.isRemoteUnuploaded()
                 }
             }
             .let { list ->
@@ -161,6 +197,7 @@ class LibraryViewModel(
             allFolders = allFolders,
             documents = visibleDocs,
             annotationCounts = counts,
+            unsyncedDocIds = unsyncedIds,
             searchQuery = filters.query,
             sortOption = filters.sort,
             filterOption = filters.filter,
@@ -175,6 +212,9 @@ class LibraryViewModel(
         started = SharingStarted.WhileSubscribed(5000L),
         initialValue = LibraryUiState()
     )
+
+    private fun PdfDoc.isRemoteUnuploaded(): Boolean =
+        localFilePath.isNullOrBlank() && driveFileId.isNullOrBlank()
 
     private fun buildBreadcrumbs(folderId: String?, folderMap: Map<String, Folder>): List<Folder> {
         val chain = mutableListOf<Folder>()
@@ -294,9 +334,19 @@ class LibraryViewModel(
             result.fold(
                 onSuccess = { onReadyToOpen(doc.id) },
                 onFailure = { err ->
-                    _events.emit(err.localizedMessage ?: "Download failed. Connect Google Drive in Sync Settings.")
+                    if (err is DriveAuthRequiredException) {
+                        _driveAuthRequests.emit(DriveAuthRequest.Open(doc, onReadyToOpen))
+                    } else {
+                        _events.emit(err.localizedMessage ?: "Download failed. Connect Google Drive in Sync Settings.")
+                    }
                 }
             )
+        }
+    }
+
+    fun emitMessage(message: String) {
+        viewModelScope.launch {
+            _events.emit(message)
         }
     }
 
@@ -309,6 +359,38 @@ class LibraryViewModel(
         }
     }
 
+    fun toggleDocumentSyncPaused(doc: PdfDoc) {
+        viewModelScope.launch {
+            syncCoordinator.toggleDocumentSyncPaused(doc.id).fold(
+                onSuccess = { paused ->
+                    _events.emit(
+                        if (paused) "Paused syncing for \"${doc.title}\""
+                        else "Resumed syncing for \"${doc.title}\""
+                    )
+                },
+                onFailure = { err ->
+                    _events.emit(err.localizedMessage ?: "Unable to update sync setting")
+                }
+            )
+        }
+    }
+
+    fun toggleFavorite(doc: PdfDoc) {
+        viewModelScope.launch {
+            syncCoordinator.toggleFavorite(doc.id).fold(
+                onSuccess = { fav ->
+                    _events.emit(
+                        if (fav) "Added \"${doc.title}\" to Favorites"
+                        else "Removed \"${doc.title}\" from Favorites"
+                    )
+                },
+                onFailure = { err ->
+                    _events.emit(err.localizedMessage ?: "Unable to update favorite")
+                }
+            )
+        }
+    }
+
     fun uploadDocumentToDrive(doc: PdfDoc) {
         viewModelScope.launch {
             _events.emit("Uploading \"${doc.title}\" to Google Drive…")
@@ -318,7 +400,7 @@ class LibraryViewModel(
                 },
                 onFailure = { err ->
                     if (err is DriveAuthRequiredException) {
-                        _driveAuthRequests.emit(doc)
+                        _driveAuthRequests.emit(DriveAuthRequest.Upload(doc))
                     } else {
                         _events.emit(err.localizedMessage ?: "Failed to upload PDF to Google Drive")
                     }

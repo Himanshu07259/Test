@@ -100,6 +100,8 @@ data class FsDocument(
     val updatedAtClientMs: Long = 0L,
     val updatedByDeviceId: String = "",
     val deleted: Boolean = false,
+    val syncPaused: Boolean = false,
+    val favorite: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -122,7 +124,9 @@ data class FsDocument(
         version = version,
         updatedAtClientMs = updatedAtClientMs,
         updatedByDeviceId = updatedByDeviceId,
-        deleted = deleted
+        deleted = deleted,
+        syncPaused = syncPaused,
+        favorite = favorite
     )
 }
 
@@ -204,6 +208,8 @@ data class FsReadingPreferences(
     val wifiOnlySync: Boolean = false,
     val autoDownloadCloudPdfs: Boolean = true,
     val darkStudyTheme: Boolean = false,
+    val openMultipleWindows: Boolean = false,
+    val extendedScreenOn: Boolean = false,
     val customPaletteJson: String? = null,
     val version: Long = 1L,
     val updatedAtClientMs: Long = 0L,
@@ -218,6 +224,8 @@ data class FsReadingPreferences(
         wifiOnlySync = wifiOnlySync,
         autoDownloadCloudPdfs = autoDownloadCloudPdfs,
         darkStudyTheme = darkStudyTheme,
+        openMultipleWindows = openMultipleWindows,
+        extendedScreenOn = extendedScreenOn,
         customPaletteJson = customPaletteJson,
         version = version,
         updatedAtClientMs = updatedAtClientMs,
@@ -532,6 +540,8 @@ class FirestoreRemoteDataSource(
                 put("updatedAtClientMs", doc.updatedAtClientMs.coerceAtLeast(0L))
                 put("updatedByDeviceId", doc.updatedByDeviceId.ifBlank { "android" }.take(128))
                 put("deleted", doc.deleted)
+                put("syncPaused", doc.syncPaused)
+                put("favorite", doc.favorite)
                 put("createdAt", FieldValue.serverTimestamp())
                 put("updatedAt", FieldValue.serverTimestamp())
             }
@@ -546,6 +556,8 @@ class FirestoreRemoteDataSource(
                 "updatedAtClientMs" to doc.updatedAtClientMs.coerceAtLeast(0L),
                 "updatedByDeviceId" to doc.updatedByDeviceId.ifBlank { "android" }.take(128),
                 "deleted" to doc.deleted,
+                "syncPaused" to doc.syncPaused,
+                "favorite" to doc.favorite,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             val folderVal = doc.folderId?.takeIf { it.isNotBlank() }
@@ -673,6 +685,8 @@ class FirestoreRemoteDataSource(
                 put("wifiOnlySync", prefs.wifiOnlySync)
                 put("autoDownloadCloudPdfs", prefs.autoDownloadCloudPdfs)
                 put("darkStudyTheme", prefs.darkStudyTheme)
+                put("openMultipleWindows", prefs.openMultipleWindows)
+                put("extendedScreenOn", prefs.extendedScreenOn)
                 prefs.customPaletteJson?.let { put("customPaletteJson", it.take(4000)) }
                 put("version", prefs.version.coerceAtLeast(1L))
                 put("updatedAtClientMs", prefs.updatedAtClientMs.coerceAtLeast(0L))
@@ -686,6 +700,8 @@ class FirestoreRemoteDataSource(
                 "wifiOnlySync" to prefs.wifiOnlySync,
                 "autoDownloadCloudPdfs" to prefs.autoDownloadCloudPdfs,
                 "darkStudyTheme" to prefs.darkStudyTheme,
+                "openMultipleWindows" to prefs.openMultipleWindows,
+                "extendedScreenOn" to prefs.extendedScreenOn,
                 "version" to prefs.version.coerceAtLeast(1L),
                 "updatedAtClientMs" to prefs.updatedAtClientMs.coerceAtLeast(0L),
                 "updatedByDeviceId" to prefs.updatedByDeviceId.ifBlank { "android" }.take(128),

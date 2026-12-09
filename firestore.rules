@@ -74,6 +74,8 @@ service cloud.firestore {
              data.updatedAtClientMs is int && data.updatedAtClientMs >= 0 &&
              data.updatedByDeviceId is string && data.updatedByDeviceId.size() >= 1 && data.updatedByDeviceId.size() <= 128 &&
              data.deleted is bool &&
+             (!('syncPaused' in data) || data.syncPaused is bool) &&
+             (!('favorite' in data) || data.favorite is bool) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -117,6 +119,8 @@ service cloud.firestore {
              data.wifiOnlySync is bool &&
              data.autoDownloadCloudPdfs is bool &&
              data.darkStudyTheme is bool &&
+             (!('openMultipleWindows' in data) || data.openMultipleWindows is bool) &&
+             (!('extendedScreenOn' in data) || data.extendedScreenOn is bool) &&
              (!('customPaletteJson' in data) || (data.customPaletteJson is string && data.customPaletteJson.size() <= 4000)) &&
              data.version is int && data.version >= 1 &&
              data.updatedAtClientMs is int && data.updatedAtClientMs >= 0 &&
@@ -155,7 +159,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'title', 'contentHash', 'fileSizeBytes', 'pageCount', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'folderId', 'title', 'contentHash', 'fileSizeBytes', 'pageCount', 'driveFileId', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'folderId', 'title', 'contentHash', 'fileSizeBytes', 'pageCount', 'driveFileId', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'syncPaused', 'favorite', 'createdAt', 'updatedAt']) &&
                          isValidDocument(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
                          isValidDocument(incoming(), userId) &&
@@ -163,7 +167,7 @@ service cloud.firestore {
                          incoming().contentHash == existing().contentHash &&
                          incoming().createdAt == existing().createdAt &&
                          (
-                           incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'title', 'driveFileId', 'pageCount', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'title', 'driveFileId', 'pageCount', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'syncPaused', 'favorite', 'updatedAt'])
                          );
         allow delete: if isOwner(userId) && isValidId(docId);
 
@@ -205,13 +209,13 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && prefId == 'reading' &&
                          incoming().keys().hasAll(['userId', 'defaultScrollMode', 'pageSpacingDp', 'wifiOnlySync', 'autoDownloadCloudPdfs', 'darkStudyTheme', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'defaultScrollMode', 'pageSpacingDp', 'wifiOnlySync', 'autoDownloadCloudPdfs', 'darkStudyTheme', 'customPaletteJson', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'defaultScrollMode', 'pageSpacingDp', 'wifiOnlySync', 'autoDownloadCloudPdfs', 'darkStudyTheme', 'openMultipleWindows', 'extendedScreenOn', 'customPaletteJson', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'createdAt', 'updatedAt']) &&
                          isValidPreferences(incoming(), userId);
         allow update: if isOwner(userId) && prefId == 'reading' &&
                          isValidPreferences(incoming(), userId) &&
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['defaultScrollMode', 'pageSpacingDp', 'wifiOnlySync', 'autoDownloadCloudPdfs', 'darkStudyTheme', 'customPaletteJson', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['defaultScrollMode', 'pageSpacingDp', 'wifiOnlySync', 'autoDownloadCloudPdfs', 'darkStudyTheme', 'openMultipleWindows', 'extendedScreenOn', 'customPaletteJson', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'updatedAt']);
         allow delete: if isOwner(userId) && prefId == 'reading';
       }
 

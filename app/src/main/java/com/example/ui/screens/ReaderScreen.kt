@@ -1,10 +1,17 @@
 package com.example.ui.screens
 
 import android.app.Activity
+import android.app.ActivityManager
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.os.Build
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -41,17 +48,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.AlertDialog
@@ -122,7 +135,11 @@ import com.example.ui.components.TextSelectionContextualBar
 import com.example.ui.theme.DefaultAnnotationSwatches
 import com.example.viewmodel.FitPreset
 import com.example.viewmodel.ReaderViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.roundToInt
 
 private data class PendingNotePlacement(
@@ -137,6 +154,7 @@ private data class PendingNotePlacement(
 @Composable
 fun ReaderScreen(
     viewModel: ReaderViewModel,
+    isStandaloneWindow: Boolean = false,
     onBack: () -> Unit,
     onOpenSyncCenter: () -> Unit = {}
 ) {
@@ -153,6 +171,36 @@ fun ReaderScreen(
     var showGoToPageDialog by remember { mutableStateOf(false) }
     var pendingNotePlacement by remember { mutableStateOf<PendingNotePlacement?>(null) }
     var editingNoteAnnotation by remember { mutableStateOf<PdfAnnotation?>(null) }
+    var isExportingPdf by remember { mutableStateOf(false) }
+    var exportedPdfFile by remember { mutableStateOf<File?>(null) }
+
+    val saveExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { destUri ->
+        val source = exportedPdfFile
+        exportedPdfFile = null
+        if (destUri != null && source != null && source.exists()) {
+            scope.launch {
+                val saveRes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val outStream = context.contentResolver.openOutputStream(destUri)
+                            ?: error("Unable to open destination file.")
+                        outStream.use { out ->
+                            source.inputStream().use { input ->
+                                input.copyTo(out)
+                            }
+                        }
+                    }
+                }
+                saveRes.fold(
+                    onSuccess = { snackbarHostState.showSnackbar("Saved annotated PDF to device") },
+                    onFailure = { err ->
+                        snackbarHostState.showSnackbar("Save failed: ${err.localizedMessage ?: "Permission denied"}")
+                    }
+                )
+            }
+        }
+    }
 
     var panOffsetX by remember { mutableFloatStateOf(0f) }
     var panOffsetY by remember { mutableFloatStateOf(0f) }
@@ -190,6 +238,48 @@ fun ReaderScreen(
         }
     }
 
+    var lastInteractionTick by remember { mutableIntStateOf(0) }
+
+    // Set Android Recents window label to document title in multi-window mode
+    LaunchedEffect(isStandaloneWindow, state.document?.title) {
+        val docTitle = state.document?.title
+        if (isStandaloneWindow && !docTitle.isNullOrBlank()) {
+            val activity = view.context.findActivity()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                activity?.setTaskDescription(
+                    ActivityManager.TaskDescription.Builder()
+                        .setLabel(docTitle)
+                        .build()
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                activity?.setTaskDescription(ActivityManager.TaskDescription(docTitle))
+            }
+        }
+    }
+
+    LaunchedEffect(state.currentPage) {
+        lastInteractionTick++
+    }
+
+    // Keep screen awake for 10 minutes longer than system screen timeout after user activity
+    LaunchedEffect(state.extendedScreenOn, lastInteractionTick) {
+        val window = view.context.findActivity()?.window
+        if (state.extendedScreenOn && window != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            delay(10 * 60 * 1000L)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    DisposableEffect(view) {
+        onDispose {
+            view.context.findActivity()?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.events.collect { msg ->
             snackbarHostState.showSnackbar(msg)
@@ -218,199 +308,23 @@ fun ReaderScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            if (!state.isFullscreen && showChromeBars) {
-                TopAppBar(
-                    windowInsets = WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background
-                    ),
-                    navigationIcon = {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier.testTag("reader_back_button")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to library")
-                        }
-                    },
-                    title = {
-                        Column(
-                            modifier = Modifier
-                                .clickable(enabled = state.pageCount > 0) { showGoToPageDialog = true }
-                        ) {
-                            Text(
-                                text = state.document?.title ?: "Loading PDF…",
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (state.pageCount > 0) {
-                                Text(
-                                    text = "Page ${state.currentPage + 1} of ${state.pageCount} • ${(state.zoomScale * 100).roundToInt()}%",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    },
-                    actions = {
-                        SyncStatusPill(
-                            syncStatus = state.syncStatus,
-                            onClick = {
-                                viewModel.syncNow()
-                                onOpenSyncCenter()
-                            },
-                            modifier = Modifier.padding(end = 2.dp)
-                        )
-                        IconButton(
-                            onClick = viewModel::toggleScrollMode,
-                            modifier = Modifier.testTag("reader_scroll_mode_button")
-                        ) {
-                            Icon(
-                                imageVector = if (state.scrollMode == ScrollMode.VERTICAL_CONTINUOUS) {
-                                    Icons.Filled.SwapVert
-                                } else {
-                                    Icons.Filled.SwapHoriz
-                                },
-                                contentDescription = if (state.scrollMode == ScrollMode.VERTICAL_CONTINUOUS) {
-                                    "Switch to horizontal pages"
-                                } else {
-                                    "Switch to vertical continuous scroll"
-                                }
-                            )
-                        }
-                        IconButton(
-                            onClick = { viewModel.toggleBookmarkForCurrentPage() },
-                            modifier = Modifier.testTag("reader_bookmark_button")
-                        ) {
-                            Icon(
-                                imageVector = if (isCurrentPageBookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
-                                contentDescription = if (isCurrentPageBookmarked) "Remove bookmark" else "Bookmark page",
-                                tint = if (isCurrentPageBookmarked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        Box {
-                            IconButton(
-                                onClick = { showOverflowMenu = true },
-                                modifier = Modifier.testTag("reader_menu_button")
-                            ) {
-                                Icon(Icons.Filled.MoreVert, "Reader options")
-                            }
-                            DropdownMenu(
-                                expanded = showOverflowMenu,
-                                onDismissRequest = { showOverflowMenu = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Search in PDF") },
-                                    leadingIcon = { Icon(Icons.Filled.Search, null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        inspectorInitialTab = 0
-                                        showInspectorSheet = true
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Study Navigator (Bookmarks & Notes)") },
-                                    leadingIcon = { Icon(Icons.Filled.MenuBook, null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        inspectorInitialTab = 1
-                                        showInspectorSheet = true
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Rotate Pages (${state.rotationDegrees}°)") },
-                                    leadingIcon = { Icon(Icons.Filled.RotateRight, null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        viewModel.rotatePages()
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            if (state.fitPreset == FitPreset.FIT_WIDTH) {
-                                                "Fit Whole Page"
-                                            } else {
-                                                "Fit to Width (Default)"
-                                            }
-                                        )
-                                    },
-                                    leadingIcon = { Icon(Icons.Filled.FitScreen, null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        val next = if (state.fitPreset == FitPreset.FIT_WIDTH) {
-                                            FitPreset.FIT_PAGE
-                                        } else {
-                                            FitPreset.FIT_WIDTH
-                                        }
-                                        viewModel.setFitPreset(next)
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Fullscreen Reading") },
-                                    leadingIcon = { Icon(Icons.Filled.Fullscreen, null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        showChromeBars = true
-                                        viewModel.toggleFullscreen()
-                                    }
-                                )
-                                val currentDoc = state.document
-                                if (currentDoc != null &&
-                                    currentDoc.driveFileId.isNullOrBlank() &&
-                                    !currentDoc.localFilePath.isNullOrBlank()
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("Upload PDF to Google Drive") },
-                                        leadingIcon = { Icon(Icons.Filled.CloudUpload, null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            viewModel.uploadToDrive()
-                                        }
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text("Export Annotated PDF") },
-                                    leadingIcon = { Icon(Icons.Filled.PictureAsPdf, null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        viewModel.exportAnnotatedPdf { result ->
-                                            result.fold(
-                                                onSuccess = { outFile ->
-                                                    val uri = FileProvider.getUriForFile(
-                                                        context,
-                                                        "${context.packageName}.fileprovider",
-                                                        outFile
-                                                    )
-                                                    val share = Intent(Intent.ACTION_SEND).apply {
-                                                        type = "application/pdf"
-                                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                    }
-                                                    context.startActivity(Intent.createChooser(share, "Share Annotated PDF"))
-                                                },
-                                                onFailure = { err ->
-                                                    scope.launch {
-                                                        snackbarHostState.showSnackbar("Export failed: ${err.localizedMessage}")
-                                                    }
-                                                }
-                                            )
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
-                )
-            }
-        }
+        snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.changes.any { it.pressed && !it.previousPressed }) {
+                                lastInteractionTick++
+                            }
+                            if (event.changes.none { it.pressed }) break
+                        }
+                    }
+                }
         ) {
             when {
                 state.isLoadingPdf -> {
@@ -522,6 +436,7 @@ fun ReaderScreen(
                         val viewportH = constraints.maxHeight.toFloat().coerceAtLeast(100f)
 
                         val currentZoomScale by rememberUpdatedState(state.zoomScale)
+                        val currentIsZoomLocked by rememberUpdatedState(state.isZoomLocked)
                         val currentActiveTool by rememberUpdatedState(state.activeTool)
                         val currentScrollMode by rememberUpdatedState(state.scrollMode)
 
@@ -537,12 +452,19 @@ fun ReaderScreen(
                                             if (pressedCount >= 2) {
                                                 val zoomChange = event.calculateZoom()
                                                 val panChange = event.calculatePan()
-                                                val newZoom = (currentZoomScale * zoomChange).coerceIn(1.0f, 5.0f)
-                                                viewModel.updateZoomScale(newZoom)
-                                                val maxPanX = (viewportW * (newZoom - 1f)) / 2f
-                                                val maxPanY = (viewportH * (newZoom - 1f)) / 2f
-                                                panOffsetX = (panOffsetX + panChange.x).coerceIn(-maxPanX, maxPanX)
-                                                panOffsetY = (panOffsetY + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                                val targetZoom = if (currentIsZoomLocked) {
+                                                    currentZoomScale
+                                                } else {
+                                                    val newZoom = (currentZoomScale * zoomChange).coerceIn(1.0f, 5.0f)
+                                                    viewModel.updateZoomScale(newZoom)
+                                                    newZoom
+                                                }
+                                                if (targetZoom > 1.01f) {
+                                                    val maxPanX = (viewportW * (targetZoom - 1f)) / 2f
+                                                    val maxPanY = (viewportH * (targetZoom - 1f)) / 2f
+                                                    panOffsetX = (panOffsetX + panChange.x).coerceIn(-maxPanX, maxPanX)
+                                                    panOffsetY = (panOffsetY + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                                }
                                                 event.changes.forEach { it.consume() }
                                             } else if (pressedCount == 1 &&
                                                 currentZoomScale > 1.02f &&
@@ -613,18 +535,26 @@ fun ReaderScreen(
                                         }
                                     },
                                     onDoubleTapPage = {
-                                        val nextZoom = if (state.zoomScale > 1.15f) 1.0f else 2.2f
-                                        viewModel.updateZoomScale(nextZoom)
-                                        if (nextZoom <= 1.01f) {
-                                            panOffsetX = 0f
-                                            panOffsetY = 0f
+                                        if (!state.isZoomLocked) {
+                                            val nextZoom = if (state.zoomScale > 1.15f) 1.0f else 2.2f
+                                            viewModel.updateZoomScale(nextZoom)
+                                            if (nextZoom <= 1.01f) {
+                                                panOffsetX = 0f
+                                                panOffsetY = 0f
+                                            }
                                         }
                                     },
                                     onLongPressText = { nx, ny ->
                                         viewModel.startWordSelection(pageIndex, nx, ny)
                                     },
+                                    onDragStartSelectionHandle = { isStart ->
+                                        viewModel.startSelectionHandleDrag(isStart)
+                                    },
                                     onUpdateSelectionHandle = { isStart, nx, ny ->
                                         viewModel.updateSelectionHandle(isStart, nx, ny)
+                                    },
+                                    onDragEndSelectionHandle = {
+                                        viewModel.endSelectionHandleDrag()
                                     },
                                     onCommitFreehand = { pts, isHigh ->
                                         viewModel.addFreehandStroke(pageIndex, pts, isHigh)
@@ -669,7 +599,7 @@ fun ReaderScreen(
                                 LazyColumn(
                                     state = lazyListState,
                                     userScrollEnabled = state.activeTool == AnnotationTool.READ_PAN,
-                                    contentPadding = PaddingValues(top = 8.dp, bottom = 140.dp),
+                                    contentPadding = PaddingValues(top = 72.dp, bottom = 140.dp),
                                     verticalArrangement = Arrangement.spacedBy(state.pageSpacingDp.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier.fillMaxSize()
@@ -698,6 +628,221 @@ fun ReaderScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Non-shifting TopAppBar overlay (fades over PDF without resizing or shifting PDF viewport)
+            AnimatedVisibility(
+                visible = !state.isFullscreen && showChromeBars,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.TopCenter)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.96f),
+                    shadowElevation = 3.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TopAppBar(
+                        windowInsets = WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = Color.Transparent
+                        ),
+                        navigationIcon = {
+                            IconButton(
+                                onClick = onBack,
+                                modifier = Modifier.testTag("reader_back_button")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to library")
+                            }
+                        },
+                        title = {
+                            Column(
+                                modifier = Modifier
+                                    .clickable(enabled = state.pageCount > 0) { showGoToPageDialog = true }
+                            ) {
+                                Text(
+                                    text = state.document?.title ?: "Loading PDF…",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (state.pageCount > 0) {
+                                    Text(
+                                        text = buildString {
+                                            append("Page ${state.currentPage + 1} of ${state.pageCount} • ${(state.zoomScale * 100).roundToInt()}%")
+                                            if (state.isZoomLocked) append(" 🔒")
+                                            if (state.document?.syncPaused == true) append(" • Paused")
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        },
+                        actions = {
+                            SyncStatusPill(
+                                syncStatus = state.syncStatus,
+                                onClick = {
+                                    viewModel.syncNow()
+                                    onOpenSyncCenter()
+                                },
+                                modifier = Modifier.padding(end = 2.dp)
+                            )
+                            IconButton(
+                                onClick = viewModel::toggleScrollMode,
+                                modifier = Modifier.testTag("reader_scroll_mode_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (state.scrollMode == ScrollMode.VERTICAL_CONTINUOUS) {
+                                        Icons.Filled.SwapVert
+                                    } else {
+                                        Icons.Filled.SwapHoriz
+                                    },
+                                    contentDescription = if (state.scrollMode == ScrollMode.VERTICAL_CONTINUOUS) {
+                                        "Switch to horizontal pages"
+                                    } else {
+                                        "Switch to vertical continuous scroll"
+                                    }
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.toggleBookmarkForCurrentPage() },
+                                modifier = Modifier.testTag("reader_bookmark_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isCurrentPageBookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                                    contentDescription = if (isCurrentPageBookmarked) "Remove bookmark" else "Bookmark page",
+                                    tint = if (isCurrentPageBookmarked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Box {
+                                IconButton(
+                                    onClick = { showOverflowMenu = true },
+                                    modifier = Modifier.testTag("reader_menu_button")
+                                ) {
+                                    Icon(Icons.Filled.MoreVert, "Reader options")
+                                }
+                                DropdownMenu(
+                                    expanded = showOverflowMenu,
+                                    onDismissRequest = { showOverflowMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Search in PDF") },
+                                        leadingIcon = { Icon(Icons.Filled.Search, null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            inspectorInitialTab = 0
+                                            showInspectorSheet = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Study Navigator (Bookmarks & Notes)") },
+                                        leadingIcon = { Icon(Icons.Filled.MenuBook, null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            inspectorInitialTab = 1
+                                            showInspectorSheet = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Rotate Pages (${state.rotationDegrees}°)") },
+                                        leadingIcon = { Icon(Icons.Filled.RotateRight, null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            viewModel.rotatePages()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (state.fitPreset == FitPreset.FIT_WIDTH) {
+                                                    "Fit Whole Page"
+                                                } else {
+                                                    "Fit to Width (Default)"
+                                                }
+                                            )
+                                        },
+                                        leadingIcon = { Icon(Icons.Filled.FitScreen, null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            val next = if (state.fitPreset == FitPreset.FIT_WIDTH) {
+                                                FitPreset.FIT_PAGE
+                                            } else {
+                                                FitPreset.FIT_WIDTH
+                                            }
+                                            viewModel.setFitPreset(next)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Fullscreen Reading") },
+                                        leadingIcon = { Icon(Icons.Filled.Fullscreen, null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showChromeBars = true
+                                            viewModel.toggleFullscreen()
+                                        }
+                                    )
+                                    val currentDoc = state.document
+                                    if (currentDoc != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(if (currentDoc.syncPaused) "Resume Syncing" else "Pause Syncing")
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (currentDoc.syncPaused) Icons.Filled.PlayArrow else Icons.Filled.PauseCircleOutline,
+                                                    null
+                                                )
+                                            },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.toggleSyncPaused()
+                                            }
+                                        )
+                                    }
+                                    if (currentDoc != null &&
+                                        currentDoc.driveFileId.isNullOrBlank() &&
+                                        !currentDoc.localFilePath.isNullOrBlank()
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Upload PDF to Google Drive") },
+                                            leadingIcon = { Icon(Icons.Filled.CloudUpload, null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.uploadToDrive()
+                                            }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Export Annotated PDF") },
+                                        leadingIcon = { Icon(Icons.Filled.PictureAsPdf, null) },
+                                        enabled = !isExportingPdf && !state.isLoadingPdf && state.pageCount > 0,
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            isExportingPdf = true
+                                            viewModel.exportAnnotatedPdf { result ->
+                                                isExportingPdf = false
+                                                result.fold(
+                                                    onSuccess = { outFile ->
+                                                        exportedPdfFile = outFile
+                                                    },
+                                                    onFailure = { err ->
+                                                        scope.launch {
+                                                            snackbarHostState.showSnackbar(
+                                                                "Export failed: ${err.localizedMessage ?: "Unable to export PDF"}"
+                                                            )
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("export_annotated_pdf_menu")
+                                    )
+                                }
+                            }
+                        }
+                    )
                 }
             }
 
@@ -732,7 +877,8 @@ fun ReaderScreen(
                     shadowElevation = 4.dp,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 8.dp)
+                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top))
+                        .padding(top = if (showChromeBars) 72.dp else 12.dp)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
@@ -822,6 +968,7 @@ fun ReaderScreen(
                 if (showChromeBars && state.pageCount > 0) {
                     AnnotationDock(
                         activeTool = state.activeTool,
+                        isZoomLocked = state.isZoomLocked,
                         penColorArgb = state.penColorArgb,
                         penWidthNorm = state.penWidthNorm,
                         highlighterColorArgb = state.highlighterColorArgb,
@@ -831,6 +978,7 @@ fun ReaderScreen(
                         canUndo = state.canUndo,
                         canRedo = state.canRedo,
                         onSelectTool = viewModel::setActiveTool,
+                        onToggleZoomLock = viewModel::toggleZoomLock,
                         onPenColorChange = viewModel::setPenColor,
                         onPenWidthChange = viewModel::setPenWidth,
                         onHighlighterColorChange = viewModel::setHighlighterColor,
@@ -971,6 +1119,111 @@ fun ReaderScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showGoToPageDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (isExportingPdf) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Exporting Annotated PDF") },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                    Text("Rendering highlights & pen annotations…")
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    exportedPdfFile?.let { outFile ->
+        AlertDialog(
+            onDismissRequest = { exportedPdfFile = null },
+            title = { Text("Annotated PDF Ready") },
+            text = {
+                Text("Save \"${outFile.name}\" to your device or open/share it with an external app.")
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            try {
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    outFile
+                                )
+                                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, "application/pdf")
+                                    clipData = ClipData.newUri(context.contentResolver, outFile.name, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                exportedPdfFile = null
+                                context.startActivity(Intent.createChooser(viewIntent, "Open Annotated PDF"))
+                            } catch (_: ActivityNotFoundException) {
+                                exportedPdfFile = null
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("No PDF viewer app found. Use Save to Device instead.")
+                                }
+                            } catch (e: Exception) {
+                                exportedPdfFile = null
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Open failed: ${e.localizedMessage}")
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Open")
+                    }
+                    TextButton(
+                        onClick = {
+                            try {
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    outFile
+                                )
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/pdf"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    putExtra(Intent.EXTRA_SUBJECT, outFile.name)
+                                    clipData = ClipData.newUri(context.contentResolver, outFile.name, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                exportedPdfFile = null
+                                context.startActivity(Intent.createChooser(share, "Share Annotated PDF"))
+                            } catch (e: Exception) {
+                                exportedPdfFile = null
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Share failed: ${e.localizedMessage}")
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Filled.Share, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Share")
+                    }
+                    Button(
+                        onClick = {
+                            saveExportLauncher.launch(outFile.name)
+                        },
+                        modifier = Modifier.testTag("export_save_device_button")
+                    ) {
+                        Icon(Icons.Filled.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { exportedPdfFile = null }) { Text("Close") }
             }
         )
     }

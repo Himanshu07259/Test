@@ -155,14 +155,20 @@ class PdfDocumentManager(private val appContext: Context) {
         title: String,
         annotationsByPage: Map<Int, List<PdfAnnotation>>
     ): Result<File> = withContext(Dispatchers.IO) {
+        if (!sourcePdf.exists() || sourcePdf.length() <= 0L) {
+            return@withContext Result.failure(IOException("Source PDF file could not be found."))
+        }
+        val pdfDoc = PdfDocument()
         try {
-            val safeName = title.replace(Regex("[^a-zA-Z0-9._\\- ]"), "_").ifBlank { "ScholarInk_Export" }
+            exportDir.mkdirs()
+            val safeName = title.replace(Regex("[^a-zA-Z0-9._\\- ]"), "_").trim().ifBlank { "ScholarInk_Export" }
             val outFile = File(exportDir, "${safeName}_annotated.pdf")
-            val pdfDoc = PdfDocument()
 
             ParcelFileDescriptor.open(sourcePdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
-                    val renderScale = 2f
+                    if (renderer.pageCount <= 0) {
+                        throw IOException("PDF contains no readable pages.")
+                    }
                     for (index in 0 until renderer.pageCount) {
                         renderer.openPage(index).use { page ->
                             val pageW = page.width.coerceAtLeast(1)
@@ -170,18 +176,25 @@ class PdfDocumentManager(private val appContext: Context) {
                             val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, index + 1).create()
                             val outPage = pdfDoc.startPage(pageInfo)
 
-                            val bmpW = (pageW * renderScale).toInt().coerceAtMost(2400)
-                            val bmpH = (pageH * renderScale).toInt().coerceAtMost(3400)
+                            val targetScale = minOf(
+                                1.6f,
+                                1600f / pageW.toFloat(),
+                                2200f / pageH.toFloat()
+                            ).coerceAtLeast(0.5f)
+                            val bmpW = (pageW * targetScale).toInt().coerceAtLeast(1)
+                            val bmpH = (pageH * targetScale).toInt().coerceAtLeast(1)
                             val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                            bmp.eraseColor(Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-
-                            val canvas = outPage.canvas
-                            canvas.drawBitmap(bmp, null, RectF(0f, 0f, pageW.toFloat(), pageH.toFloat()), null)
-                            bmp.recycle()
+                            try {
+                                bmp.eraseColor(Color.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                val canvas = outPage.canvas
+                                canvas.drawBitmap(bmp, null, RectF(0f, 0f, pageW.toFloat(), pageH.toFloat()), null)
+                            } finally {
+                                bmp.recycle()
+                            }
 
                             val anns = annotationsByPage[index].orEmpty().filter { !it.deleted }
-                            drawAnnotationsOnAndroidCanvas(canvas, pageW.toFloat(), pageH.toFloat(), anns)
+                            drawAnnotationsOnAndroidCanvas(outPage.canvas, pageW.toFloat(), pageH.toFloat(), anns)
                             pdfDoc.finishPage(outPage)
                         }
                     }
@@ -190,15 +203,20 @@ class PdfDocumentManager(private val appContext: Context) {
 
             FileOutputStream(outFile).use { fos ->
                 pdfDoc.writeTo(fos)
+                fos.fd.sync()
             }
-            pdfDoc.close()
             Result.success(outFile)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            Result.failure(if (t is Exception) t else IOException(t.message ?: "Export failed", t))
+        } finally {
+            try {
+                pdfDoc.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun drawAnnotationsOnAndroidCanvas(
+    internal fun drawAnnotationsOnAndroidCanvas(
         canvas: Canvas,
         width: Float,
         height: Float,
@@ -287,14 +305,44 @@ class PdfDocumentManager(private val appContext: Context) {
                 AnnotationType.TEXT_NOTE, AnnotationType.STICKY_NOTE -> {
                     val b = ann.payload.boundingBox()
                     val text = ann.textContent.orEmpty()
-                    paint.style = Paint.Style.FILL
                     val rx = b.left * width
                     val ry = b.top * height
                     if (ann.type == AnnotationType.STICKY_NOTE) {
-                        canvas.drawCircle(rx, ry, 10f, paint)
+                        paint.style = Paint.Style.FILL
+                        canvas.drawCircle(rx + 8f, ry + 8f, 9f, paint)
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = 1.2f
+                        paint.color = Color.argb(180, 31, 27, 22)
+                        canvas.drawCircle(rx + 8f, ry + 8f, 9f, paint)
                     } else if (text.isNotBlank()) {
-                        paint.textSize = (width * 0.022f).coerceIn(10f, 18f)
-                        canvas.drawText(text, rx, ry + paint.textSize, paint)
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.rgb(31, 27, 22)
+                        paint.textSize = (width * 0.02f).coerceIn(9f, 14f)
+                        val maxTextW = (b.width * width).coerceAtLeast(100f) - 10f
+                        val wrappedLines = mutableListOf<String>()
+                        for (paragraph in text.split('\n')) {
+                            var start = 0
+                            while (start < paragraph.length) {
+                                val count = paint.breakText(paragraph, start, paragraph.length, true, maxTextW, null).coerceAtLeast(1)
+                                wrappedLines += paragraph.substring(start, start + count)
+                                start += count
+                            }
+                        }
+                        val lineHeight = paint.textSize * 1.25f
+                        val boxW = (b.width * width).coerceAtLeast(100f)
+                        val boxH = maxOf((b.height * height).coerceAtLeast(22f), wrappedLines.size * lineHeight + 10f)
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.argb(56, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
+                        canvas.drawRoundRect(RectF(rx, ry, rx + boxW, ry + boxH), 6f, 6f, paint)
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = 1.2f
+                        paint.color = Color.argb(190, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
+                        canvas.drawRoundRect(RectF(rx, ry, rx + boxW, ry + boxH), 6f, 6f, paint)
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.rgb(31, 27, 22)
+                        wrappedLines.forEachIndexed { lineIdx, line ->
+                            canvas.drawText(line, rx + 5f, ry + 5f + paint.textSize + lineIdx * lineHeight, paint)
+                        }
                     }
                 }
             }

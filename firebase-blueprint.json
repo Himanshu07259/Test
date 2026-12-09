@@ -37,6 +37,8 @@
         "updatedAtClientMs": { "type": "integer", "description": "Client epoch milliseconds" },
         "updatedByDeviceId": { "type": "string", "description": "Mutating device ID" },
         "deleted": { "type": "boolean", "description": "Soft-delete tombstone flag" },
+        "syncPaused": { "type": "boolean", "description": "Cross-device per-document sync pause toggle" },
+        "favorite": { "type": "boolean", "description": "User favorite flag for quick filtering" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp" }
       },
@@ -110,6 +112,8 @@
         "wifiOnlySync": { "type": "boolean" },
         "autoDownloadCloudPdfs": { "type": "boolean" },
         "darkStudyTheme": { "type": "boolean" },
+        "openMultipleWindows": { "type": "boolean" },
+        "extendedScreenOn": { "type": "boolean" },
         "customPaletteJson": { "type": "string" },
         "version": { "type": "integer" },
         "updatedAtClientMs": { "type": "integer" },

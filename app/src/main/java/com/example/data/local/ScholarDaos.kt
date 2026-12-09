@@ -126,8 +126,17 @@ interface SyncOutboxDao {
     )
     suspend fun getPendingForUser(userId: String): List<SyncOutboxEntity>
 
-    @Query("SELECT COUNT(*) FROM sync_outbox WHERE userId = :userId")
+    @Query(
+        """
+        SELECT COUNT(*) FROM sync_outbox
+        WHERE userId = :userId
+        AND (documentId IS NULL OR documentId NOT IN (SELECT id FROM documents WHERE syncPaused = 1))
+        """
+    )
     fun observePendingCount(userId: String): Flow<Int>
+
+    @Query("SELECT DISTINCT documentId FROM sync_outbox WHERE userId = :userId AND documentId IS NOT NULL")
+    fun observePendingDocumentIds(userId: String): Flow<List<String>>
 
     @Query("SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE userId = :userId AND entityType = :entityType AND entityId = :entityId)")
     suspend fun hasPending(userId: String, entityType: String, entityId: String): Boolean

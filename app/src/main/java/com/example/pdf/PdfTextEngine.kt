@@ -92,10 +92,16 @@ data class PdfPageTextData(
 
     fun findNearestCharIndex(nx: Float, ny: Float): Int? {
         if (glyphs.isEmpty()) return null
-        return glyphs.minByOrNull { g ->
+        val candidates = glyphs.filter { !it.char.isWhitespace() }.ifEmpty { glyphs }
+        val sameLineCandidates = candidates.filter { g ->
+            val halfBand = g.rect.height.coerceAtLeast(0.015f) * 1.15f
+            kotlin.math.abs(g.rect.centerY - ny) <= halfBand
+        }
+        val pool = sameLineCandidates.ifEmpty { candidates }
+        return pool.minByOrNull { g ->
             val dx = g.rect.centerX - nx
             val dy = g.rect.centerY - ny
-            dx * dx + dy * dy * 4f
+            dx * dx + dy * dy * 9f
         }?.charIndex
     }
 }

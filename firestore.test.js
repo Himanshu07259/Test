@@ -415,6 +415,30 @@ test("Annotations, bookmarks, preferences, and devices mirror Kotlin payloads an
     })
   );
 
+  // Update syncPaused & favorite booleans (and reject invalid non-bool types)
+  await assertSucceeds(
+    docRef.update({
+      syncPaused: true,
+      favorite: true,
+      version: 2,
+      updatedAtClientMs: 2000,
+      updatedByDeviceId: "tablet_1",
+      updatedAt: pastDate(600),
+    })
+  );
+  await assertFails(
+    docRef.update({
+      syncPaused: "yes",
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertFails(
+    docRef.update({
+      favorite: 1,
+      updatedAt: pastDate(500),
+    })
+  );
+
   // Preferences 'reading' doc only
   const prefRef = aliceDb
     .collection("users")
@@ -429,11 +453,35 @@ test("Annotations, bookmarks, preferences, and devices mirror Kotlin payloads an
       wifiOnlySync: false,
       autoDownloadCloudPdfs: true,
       darkStudyTheme: false,
+      openMultipleWindows: false,
+      extendedScreenOn: false,
       version: 1,
       updatedAtClientMs: 1000,
       updatedByDeviceId: "tablet_1",
       createdAt: created,
       updatedAt: created,
+    })
+  );
+  await assertSucceeds(
+    prefRef.update({
+      openMultipleWindows: true,
+      extendedScreenOn: true,
+      version: 2,
+      updatedAtClientMs: 2000,
+      updatedByDeviceId: "phone_2",
+      updatedAt: pastDate(400),
+    })
+  );
+  await assertFails(
+    prefRef.update({
+      openMultipleWindows: "true",
+      updatedAt: pastDate(300),
+    })
+  );
+  await assertFails(
+    prefRef.update({
+      extendedScreenOn: 600,
+      updatedAt: pastDate(300),
     })
   );
   await assertFails(

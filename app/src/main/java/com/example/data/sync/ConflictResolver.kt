@@ -57,7 +57,13 @@ object ConflictResolver {
     }
 
     fun resolveDocument(local: PdfDoc?, remote: PdfDoc, hasPendingLocalEdit: Boolean): PdfDoc {
-        if (local == null) return remote
+        if (local == null) {
+            return remote.copy(
+                localFilePath = null,
+                thumbnailPath = null,
+                downloadState = if (!remote.driveFileId.isNullOrBlank()) DownloadState.CLOUD_ONLY else DownloadState.LOCAL_ONLY
+            )
+        }
 
         // Always preserve local binary file/thumbnail state on this device!
         val mergedLocalPath = local.localFilePath
@@ -80,7 +86,7 @@ object ConflictResolver {
             ) remote else local
         }
 
-        // Preserve further reading progress if timestamps are within 2 seconds or local pending
+        // Preserve further reading progress if local pending wins
         val resolvedPage = if (hasPendingLocalEdit && winner == local) {
             local.lastReadPage
         } else {

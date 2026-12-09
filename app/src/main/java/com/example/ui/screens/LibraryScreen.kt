@@ -39,15 +39,20 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarOutline
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -97,6 +102,7 @@ import com.example.model.Folder
 import com.example.model.PdfDoc
 import com.example.ui.components.SyncCenterSheet
 import com.example.ui.components.SyncStatusPill
+import com.example.viewmodel.DriveAuthRequest
 import com.example.viewmodel.LibraryFilterOption
 import com.example.viewmodel.LibrarySortOption
 import com.example.viewmodel.LibraryViewModel
@@ -130,7 +136,7 @@ fun LibraryScreen(
     var movingDoc by remember { mutableStateOf<PdfDoc?>(null) }
     var deletingDoc by remember { mutableStateOf<PdfDoc?>(null) }
     var deletingFolder by remember { mutableStateOf<Folder?>(null) }
-    var pendingDriveUploadDoc by remember { mutableStateOf<PdfDoc?>(null) }
+    var pendingDriveAuthRequest by remember { mutableStateOf<DriveAuthRequest?>(null) }
 
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -144,28 +150,34 @@ fun LibraryScreen(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         val activity = context as? Activity
+        val pending = pendingDriveAuthRequest
+        pendingDriveAuthRequest = null
         if (result.resultCode == Activity.RESULT_OK && activity != null) {
             if (driveAuthHelper.handleConsentResult(activity, result.data)) {
                 onDriveAuthorized()
-                val pending = pendingDriveUploadDoc
-                pendingDriveUploadDoc = null
-                if (pending != null) {
-                    viewModel.uploadDocumentToDrive(pending)
-                } else {
-                    scope.launch { snackbarHostState.showSnackbar("Google Drive App Folder connected") }
+                when (pending) {
+                    is DriveAuthRequest.Upload -> viewModel.uploadDocumentToDrive(pending.doc)
+                    is DriveAuthRequest.Open -> viewModel.openDocument(pending.doc, pending.onReadyToOpen)
+                    null -> scope.launch { snackbarHostState.showSnackbar("Google Drive App Folder connected") }
                 }
             } else {
-                pendingDriveUploadDoc = null
                 scope.launch {
-                    snackbarHostState.showSnackbar("Google Drive authorization did not return a token. Notes still sync automatically.")
+                    val msg = if (pending is DriveAuthRequest.Open) {
+                        "This PDF exists only on another device and has not been uploaded to Google Drive yet."
+                    } else {
+                        "Google Drive authorization did not return a token. Notes still sync automatically."
+                    }
+                    snackbarHostState.showSnackbar(msg)
                 }
             }
         } else {
-            pendingDriveUploadDoc = null
             scope.launch {
-                snackbarHostState.showSnackbar(
+                val msg = if (pending is DriveAuthRequest.Open) {
+                    "This PDF exists only on another device and has not been uploaded to Google Drive yet."
+                } else {
                     "Google Drive access cancelled or blocked (if Error 403, add your Google account to OAuth Test Users). Notes still sync."
-                )
+                }
+                snackbarHostState.showSnackbar(msg)
             }
         }
     }
@@ -177,22 +189,29 @@ fun LibraryScreen(
     }
 
     LaunchedEffect(Unit) {
-        viewModel.driveAuthRequests.collect { doc ->
+        viewModel.driveAuthRequests.collect { request ->
             val activity = context as? Activity ?: return@collect
-            pendingDriveUploadDoc = doc
+            pendingDriveAuthRequest = request
             driveAuthHelper.requestInteractiveAuthorization(activity) { req ->
                 driveConsentLauncher.launch(req)
             }.onSuccess { token ->
                 if (!token.isNullOrBlank()) {
                     onDriveAuthorized()
-                    pendingDriveUploadDoc = null
-                    viewModel.uploadDocumentToDrive(doc)
+                    pendingDriveAuthRequest = null
+                    when (request) {
+                        is DriveAuthRequest.Upload -> viewModel.uploadDocumentToDrive(request.doc)
+                        is DriveAuthRequest.Open -> viewModel.openDocument(request.doc, request.onReadyToOpen)
+                    }
                 }
             }.onFailure { err ->
-                pendingDriveUploadDoc = null
-                snackbarHostState.showSnackbar(
-                    "Google Drive error: ${err.localizedMessage ?: "Check OAuth consent configuration"}"
-                )
+                pendingDriveAuthRequest = null
+                if (request is DriveAuthRequest.Open) {
+                    snackbarHostState.showSnackbar("This PDF exists only on another device and has not been uploaded to Google Drive yet.")
+                } else {
+                    snackbarHostState.showSnackbar(
+                        "Google Drive error: ${err.localizedMessage ?: "Check OAuth consent configuration"}"
+                    )
+                }
             }
         }
     }
@@ -382,7 +401,7 @@ fun LibraryScreen(
                 }
             }
 
-            // Drive banner prompt if user hasn't authorized Drive App Folder yet
+            // Drive banner prompt when Google Drive App Folder is not yet authorized
             if (!state.syncStatus.driveAuthorized && state.syncStatus.isOnline) {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
@@ -396,9 +415,9 @@ fun LibraryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Enable Cloud PDF Sync", style = MaterialTheme.typography.titleSmall)
+                            Text("Enable Cloud PDF Storage", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "Connect Google Drive App Folder to automatically sync PDF files across devices.",
+                                "Connect Google Drive App Folder to upload and access PDFs across devices.",
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
@@ -460,14 +479,24 @@ fun LibraryScreen(
                             }
                         }
                         Text(
-                            text = if (state.searchQuery.isNotBlank()) "No matching PDFs or folders" else "Your study desk is ready",
+                            text = when {
+                                state.searchQuery.isNotBlank() -> "No matching PDFs or folders"
+                                state.filterOption == LibraryFilterOption.FAVORITES -> "No favorite PDFs yet"
+                                state.filterOption == LibraryFilterOption.LOCAL_UNUPLOADED -> "No local unuploaded PDFs on this device"
+                                state.filterOption == LibraryFilterOption.UNSYNCED -> "Everything is synced"
+                                state.filterOption == LibraryFilterOption.OTHER_DEVICES -> "No unuploaded PDFs on other devices"
+                                else -> "Your study desk is ready"
+                            },
                             style = MaterialTheme.typography.headlineSmall
                         )
                         Text(
-                            text = if (state.searchQuery.isNotBlank()) {
-                                "Try a different keyword or clear your search filter."
-                            } else {
-                                "Tap Import PDF to add textbooks, papers, or problem sets. Everything syncs across your devices."
+                            text = when {
+                                state.searchQuery.isNotBlank() -> "Try a different keyword or clear your search filter."
+                                state.filterOption == LibraryFilterOption.FAVORITES -> "Use the 3-dots menu on any PDF card to add it to Favorites."
+                                state.filterOption == LibraryFilterOption.LOCAL_UNUPLOADED -> "Locally imported PDFs that have not been uploaded to Google Drive appear here."
+                                state.filterOption == LibraryFilterOption.UNSYNCED -> "Paused PDFs or documents with pending sync changes appear here."
+                                state.filterOption == LibraryFilterOption.OTHER_DEVICES -> "PDFs imported on your other devices that have not been uploaded to Google Drive yet will appear here."
+                                else -> "Tap Import PDF to add textbooks, papers, or problem sets. Everything syncs across your devices."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -500,6 +529,8 @@ fun LibraryScreen(
                                 viewModel.openDocument(doc, onReadyToOpen = onOpenDocument)
                             },
                             onUploadToDrive = { viewModel.uploadDocumentToDrive(doc) },
+                            onToggleSyncPaused = { viewModel.toggleDocumentSyncPaused(doc) },
+                            onToggleFavorite = { viewModel.toggleFavorite(doc) },
                             onRename = { renamingDoc = doc },
                             onMove = { movingDoc = doc },
                             onShare = {
@@ -716,6 +747,8 @@ private fun DocumentCard(
     isDownloading: Boolean,
     onClick: () -> Unit,
     onUploadToDrive: () -> Unit,
+    onToggleSyncPaused: () -> Unit,
+    onToggleFavorite: () -> Unit,
     onRename: () -> Unit,
     onMove: () -> Unit,
     onShare: () -> Unit,
@@ -765,6 +798,25 @@ private fun DocumentCard(
                     )
                 }
 
+                if (doc.favorite) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Star,
+                            contentDescription = "Favorite",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(4.dp)
+                                .size(14.dp)
+                        )
+                    }
+                }
+
                 val canUploadToDrive = doc.driveFileId.isNullOrBlank() &&
                     !doc.localFilePath.isNullOrBlank() &&
                     doc.downloadState != DownloadState.UPLOADING
@@ -798,6 +850,14 @@ private fun DocumentCard(
                             doc.downloadState == DownloadState.UPLOADING -> {
                                 CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
                                 Text("Uploading", style = MaterialTheme.typography.labelSmall)
+                            }
+                            doc.syncPaused -> {
+                                Icon(Icons.Filled.PauseCircleOutline, "Sync paused", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Paused", style = MaterialTheme.typography.labelSmall)
+                            }
+                            doc.localFilePath.isNullOrBlank() && doc.driveFileId.isNullOrBlank() -> {
+                                Icon(Icons.Filled.Devices, "On another device", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Other Device", style = MaterialTheme.typography.labelSmall)
                             }
                             doc.localFilePath.isNullOrBlank() && !doc.driveFileId.isNullOrBlank() -> {
                                 Icon(Icons.Filled.CloudDownload, "Cloud only", modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
@@ -846,6 +906,18 @@ private fun DocumentCard(
                         Icon(Icons.Filled.MoreVert, "Document actions", modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                        DropdownMenuItem(
+                            text = { Text(if (doc.favorite) "Remove from Favorites" else "Add to Favorites") },
+                            leadingIcon = {
+                                Icon(
+                                    if (doc.favorite) Icons.Filled.Star else Icons.Filled.StarOutline,
+                                    null,
+                                    tint = if (doc.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            },
+                            onClick = { menuExpanded = false; onToggleFavorite() },
+                            modifier = Modifier.testTag("doc_toggle_favorite_${doc.id}")
+                        )
                         if (doc.driveFileId.isNullOrBlank() && !doc.localFilePath.isNullOrBlank()) {
                             DropdownMenuItem(
                                 text = { Text("Upload to Google Drive") },
@@ -855,6 +927,17 @@ private fun DocumentCard(
                                 modifier = Modifier.testTag("doc_upload_drive_${doc.id}")
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text(if (doc.syncPaused) "Resume Syncing" else "Pause Syncing") },
+                            leadingIcon = {
+                                Icon(
+                                    if (doc.syncPaused) Icons.Filled.PlayArrow else Icons.Filled.PauseCircleOutline,
+                                    null
+                                )
+                            },
+                            onClick = { menuExpanded = false; onToggleSyncPaused() },
+                            modifier = Modifier.testTag("doc_toggle_pause_${doc.id}")
+                        )
                         DropdownMenuItem(
                             text = { Text("Rename") },
                             leadingIcon = { Icon(Icons.Filled.Edit, null) },

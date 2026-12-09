@@ -76,13 +76,20 @@ enum class SyncPhase {
     SYNC_FAILED
 }
 
+data class DriveStorageQuota(
+    val usedBytes: Long,
+    val limitBytes: Long?,
+    val usedInDriveBytes: Long = usedBytes
+)
+
 data class SyncStatusUi(
     val phase: SyncPhase = SyncPhase.SYNCED,
     val pendingCount: Int = 0,
     val lastSyncMs: Long = 0L,
     val lastError: String? = null,
     val driveAuthorized: Boolean = false,
-    val isOnline: Boolean = true
+    val isOnline: Boolean = true,
+    val driveStorageQuota: DriveStorageQuota? = null
 )
 
 data class NormPoint(
@@ -328,7 +335,9 @@ data class PdfDoc(
     val version: Long = 1L,
     val updatedAtClientMs: Long = System.currentTimeMillis(),
     val updatedByDeviceId: String = "",
-    val deleted: Boolean = false
+    val deleted: Boolean = false,
+    val syncPaused: Boolean = false,
+    val favorite: Boolean = false
 )
 
 data class PdfAnnotation(
@@ -368,6 +377,8 @@ data class ReadingPreferences(
     val wifiOnlySync: Boolean = false,
     val autoDownloadCloudPdfs: Boolean = true,
     val darkStudyTheme: Boolean = false,
+    val openMultipleWindows: Boolean = false,
+    val extendedScreenOn: Boolean = false,
     val customPaletteJson: String? = null,
     val version: Long = 1L,
     val updatedAtClientMs: Long = System.currentTimeMillis(),

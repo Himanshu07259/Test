@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import com.example.model.DriveStorageQuota
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,7 +25,9 @@ interface CloudFileStorageProvider {
     suspend fun uploadPdf(localFile: File, remoteName: String, contentHash: String, existingRemoteFileId: String?): Result<String>
     suspend fun downloadPdf(remoteFileId: String, destinationFile: File): Result<Unit>
     suspend fun findPdfByHash(contentHash: String): Result<String?>
+    suspend fun findPdfByName(remoteName: String): Result<String?> = Result.success(null)
     suspend fun deletePdf(remoteFileId: String): Result<Unit>
+    suspend fun getStorageQuota(): Result<DriveStorageQuota> = Result.failure(UnsupportedOperationException("Storage quota unavailable"))
 }
 
 class DriveAuthRequiredException(message: String) : IOException(message)
@@ -45,6 +48,7 @@ class GoogleDriveAppFolderProvider(
     companion object {
         private const val FILES_URL = "https://www.googleapis.com/drive/v3/files"
         private const val UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+        private const val ABOUT_URL = "https://www.googleapis.com/drive/v3/about"
     }
 
     override suspend fun isAuthorized(): Boolean = !accessTokenProvider().isNullOrBlank()
@@ -132,6 +136,91 @@ class GoogleDriveAppFolderProvider(
                 }
             }
             Result.success(null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun findPdfByName(remoteName: String): Result<String?> = withContext(Dispatchers.IO) {
+        try {
+            var bearer = requireBearer()
+            val safeName = remoteName.replace("\\", "\\\\").replace("'", "\\'")
+            val rawQuery = "name = '$safeName' and 'appDataFolder' in parents and trashed = false"
+            val encodedQ = URLEncoder.encode(rawQuery, "UTF-8")
+            val url = "$FILES_URL?q=$encodedQ&spaces=appDataFolder&fields=files(id,name,size)"
+
+            fun buildReq(authHeader: String) = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", authHeader)
+                .get()
+                .build()
+
+            var retriedAuth = false
+            while (true) {
+                client.newCall(buildReq(bearer)).execute().use { response ->
+                    val bodyStr = response.body?.string()
+                    if (response.code == 401 && !retriedAuth) {
+                        retriedAuth = true
+                        bearer = refreshBearerAfter401()
+                    } else if (!response.isSuccessful) {
+                        throwMappedHttpError(response.code, bodyStr, "name search")
+                    } else {
+                        val files = if (bodyStr.isNullOrBlank()) null else JSONObject(bodyStr).optJSONArray("files")
+                        if (files != null && files.length() > 0) {
+                            return@withContext Result.success(files.getJSONObject(0).getString("id"))
+                        }
+                        return@withContext Result.success(null)
+                    }
+                }
+            }
+            Result.success(null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun getStorageQuota(): Result<DriveStorageQuota> = withContext(Dispatchers.IO) {
+        try {
+            var bearer = requireBearer()
+            val url = "$ABOUT_URL?fields=storageQuota(limit,usage,usageInDrive,usageInDriveTrash)"
+
+            fun buildReq(authHeader: String) = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", authHeader)
+                .get()
+                .build()
+
+            var retriedAuth = false
+            while (true) {
+                client.newCall(buildReq(bearer)).execute().use { response ->
+                    val bodyStr = response.body?.string()
+                    if (response.code == 401 && !retriedAuth) {
+                        retriedAuth = true
+                        bearer = refreshBearerAfter401()
+                    } else if (!response.isSuccessful) {
+                        throwMappedHttpError(response.code, bodyStr, "storage quota")
+                    } else {
+                        val root = if (bodyStr.isNullOrBlank()) JSONObject() else JSONObject(bodyStr)
+                        val quota = root.optJSONObject("storageQuota")
+                            ?: throw IOException("Google Drive did not return storage quota.")
+                        val usage = quota.optString("usage", "0").toLongOrNull() ?: 0L
+                        val limit = quota.optString("limit", "").toLongOrNull()?.takeIf { it > 0L }
+                        val inDrive = quota.optString("usageInDrive", "").toLongOrNull() ?: usage
+                        return@withContext Result.success(
+                            DriveStorageQuota(
+                                usedBytes = usage.coerceAtLeast(0L),
+                                limitBytes = limit,
+                                usedInDriveBytes = inDrive.coerceAtLeast(0L)
+                            )
+                        )
+                    }
+                }
+            }
+            throw IOException("Storage quota fetch failed unexpectedly")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

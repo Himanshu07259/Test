@@ -21,6 +21,7 @@ import com.example.data.remote.DriveAuthRequiredException
 import com.example.model.Bookmark
 import com.example.model.ConnectedDevice
 import com.example.model.DownloadState
+import com.example.model.DriveStorageQuota
 import com.example.model.Folder
 import com.example.model.PdfAnnotation
 import com.example.model.PdfDoc
@@ -34,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,12 +43,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 import java.net.ConnectException
@@ -82,16 +86,18 @@ class SyncCoordinator(
     private val deviceDao = database.deviceDao()
     private val outboxDao = database.syncOutboxDao()
 
+    private val listenerLock = Any()
     private var sessionJob: Job? = null
-    private var activeDocListenerJob: Job? = null
+    private var sessionHolders: Int = 0
+    private val activeDocListeners = mutableMapOf<String, Pair<Int, Job>>()
     private var debouncedFlushJob: Job? = null
     private var activeUserId: String? = null
-    private var activeOpenDocId: String? = null
 
     private val _syncPhase = MutableStateFlow(SyncPhase.SYNCED)
     private val _lastSyncMs = MutableStateFlow(0L)
     private val _lastError = MutableStateFlow<String?>(null)
     private val _driveAuthorized = MutableStateFlow(false)
+    private val _driveStorageQuota = MutableStateFlow<DriveStorageQuota?>(null)
     private val _syncStatus = MutableStateFlow(SyncStatusUi())
     val syncStatus: StateFlow<SyncStatusUi> = _syncStatus.asStateFlow()
 
@@ -121,6 +127,30 @@ class SyncCoordinator(
     fun observeConnectedDevices(userId: String): Flow<List<ConnectedDevice>> =
         deviceDao.observeDevices(userId).map { list -> list.map { it.toDomain() } }
 
+    fun observePendingDocumentIds(userId: String): Flow<Set<String>> =
+        outboxDao.observePendingDocumentIds(userId).map { it.toSet() }
+
+    fun acquireSession(userId: String) {
+        synchronized(listenerLock) {
+            if (activeUserId != userId) {
+                sessionHolders = 0
+            }
+            sessionHolders++
+        }
+        startSession(userId)
+    }
+
+    fun releaseSession(userId: String) {
+        val shouldStop = synchronized(listenerLock) {
+            if (activeUserId != userId) return
+            sessionHolders = (sessionHolders - 1).coerceAtLeast(0)
+            sessionHolders == 0
+        }
+        if (shouldStop) {
+            stopSession()
+        }
+    }
+
     fun startSession(userId: String) {
         if (activeUserId == userId && sessionJob?.isActive == true) return
         stopSession()
@@ -138,7 +168,8 @@ class SyncCoordinator(
                     _lastSyncMs,
                     _lastError,
                     _driveAuthorized,
-                    connectivityObserver.networkState
+                    connectivityObserver.networkState,
+                    _driveStorageQuota
                 ) { values ->
                     val phase = values[0] as SyncPhase
                     val pending = values[1] as Int
@@ -146,6 +177,7 @@ class SyncCoordinator(
                     val err = values[3] as String?
                     val driveOk = values[4] as Boolean
                     val net = values[5] as NetworkState
+                    val quota = values[6] as DriveStorageQuota?
                     val effectivePhase = when {
                         !net.isOnline -> SyncPhase.OFFLINE
                         phase == SyncPhase.SYNCING -> SyncPhase.SYNCING
@@ -159,7 +191,8 @@ class SyncCoordinator(
                         lastSyncMs = lastSync,
                         lastError = err,
                         driveAuthorized = driveOk,
-                        isOnline = net.isOnline
+                        isOnline = net.isOnline,
+                        driveStorageQuota = quota
                     )
                 }.collect { _syncStatus.value = it }
             }
@@ -198,14 +231,21 @@ class SyncCoordinator(
                         for (rd in remoteDocs) {
                             val local = documentDao.getById(rd.id)?.toDomain()
                             val pending = outboxDao.hasPending(userId, SyncEntityType.DOCUMENT, rd.id)
+                            if (local?.syncPaused == true) {
+                                val remoteResumed = !rd.syncPaused &&
+                                    (rd.version > local.version ||
+                                        (rd.version == local.version && rd.updatedAtClientMs > local.updatedAtClientMs))
+                                if (!remoteResumed) continue
+                            }
                             val resolved = ConflictResolver.resolveDocument(local, rd, pending)
                             documentDao.upsert(resolved.toEntity())
 
-                            // Pull initial annotations & bookmarks for newly discovered remote documents
-                            if (local == null && !resolved.deleted) {
+                            // Pull initial annotations & bookmarks if newly discovered or resumed from pause
+                            if (!resolved.deleted && !resolved.syncPaused && (local == null || local.syncPaused)) {
                                 launch { pullDocumentDetails(userId, resolved.id) }
                             }
                             if (!resolved.deleted &&
+                                !resolved.syncPaused &&
                                 resolved.localFilePath.isNullOrBlank() &&
                                 !resolved.driveFileId.isNullOrBlank() &&
                                 prefs.autoDownloadCloudPdfs
@@ -245,54 +285,93 @@ class SyncCoordinator(
     }
 
     fun stopSession() {
-        activeDocListenerJob?.cancel()
-        activeDocListenerJob = null
+        synchronized(listenerLock) {
+            activeDocListeners.values.forEach { it.second.cancel() }
+            activeDocListeners.clear()
+            sessionHolders = 0
+        }
         debouncedFlushJob?.cancel()
         debouncedFlushJob = null
         sessionJob?.cancel()
         sessionJob = null
         activeUserId = null
-        activeOpenDocId = null
+    }
+
+    internal fun shutdown() {
+        stopSession()
+        scope.cancel()
+        connectivityObserver.unregister()
+    }
+
+    fun acquireOpenDocument(userId: String, docId: String) {
+        synchronized(listenerLock) {
+            val existing = activeDocListeners[docId]
+            if (existing != null && existing.second.isActive) {
+                activeDocListeners[docId] = (existing.first + 1) to existing.second
+                return
+            }
+            val job = launchDocListeners(userId, docId)
+            activeDocListeners[docId] = 1 to job
+        }
+    }
+
+    fun releaseOpenDocument(docId: String) {
+        synchronized(listenerLock) {
+            val existing = activeDocListeners[docId] ?: return
+            val nextCount = existing.first - 1
+            if (nextCount <= 0) {
+                existing.second.cancel()
+                activeDocListeners.remove(docId)
+            } else {
+                activeDocListeners[docId] = nextCount to existing.second
+            }
+        }
     }
 
     fun setActiveOpenDocument(userId: String, docId: String?) {
-        if (activeOpenDocId == docId && activeDocListenerJob?.isActive == true) return
-        activeOpenDocId = docId
-        activeDocListenerJob?.cancel()
-        if (docId == null) return
+        if (docId == null) {
+            synchronized(listenerLock) {
+                activeDocListeners.values.forEach { it.second.cancel() }
+                activeDocListeners.clear()
+            }
+        } else {
+            acquireOpenDocument(userId, docId)
+        }
+    }
 
-        activeDocListenerJob = scope.launch {
-            launch {
-                remote.observeAnnotations(userId, docId)
-                    .resilientObserve("annotations/$docId")
-                    .collect { remoteList ->
-                        for (ra in remoteList) {
-                            val local = annotationDao.getById(ra.id)?.toDomain()
-                            val pending = outboxDao.hasPending(userId, SyncEntityType.ANNOTATION, ra.id)
-                            when (val outcome = ConflictResolver.resolveAnnotation(local, ra, pending, currentDeviceId)) {
-                                is AnnotationMergeOutcome.KeepLocal -> annotationDao.upsert(outcome.annotation.toEntity())
-                                is AnnotationMergeOutcome.TakeRemote -> annotationDao.upsert(outcome.annotation.toEntity())
-                                is AnnotationMergeOutcome.MergedWithConflictCopy -> {
-                                    annotationDao.upsert(outcome.primary.toEntity())
-                                    annotationDao.upsert(outcome.conflictCopy.toEntity())
-                                    enqueueOutbox(userId, SyncEntityType.ANNOTATION, outcome.conflictCopy.id, docId, SyncOperation.UPSERT)
-                                }
+    private fun launchDocListeners(userId: String, docId: String): Job = scope.launch {
+        launch {
+            remote.observeAnnotations(userId, docId)
+                .resilientObserve("annotations/$docId")
+                .collect { remoteList ->
+                    if (documentDao.getById(docId)?.syncPaused == true) return@collect
+                    for (ra in remoteList) {
+                        val local = annotationDao.getById(ra.id)?.toDomain()
+                        val pending = outboxDao.hasPending(userId, SyncEntityType.ANNOTATION, ra.id)
+                        when (val outcome = ConflictResolver.resolveAnnotation(local, ra, pending, currentDeviceId)) {
+                            is AnnotationMergeOutcome.KeepLocal -> annotationDao.upsert(outcome.annotation.toEntity())
+                            is AnnotationMergeOutcome.TakeRemote -> annotationDao.upsert(outcome.annotation.toEntity())
+                            is AnnotationMergeOutcome.MergedWithConflictCopy -> {
+                                annotationDao.upsert(outcome.primary.toEntity())
+                                annotationDao.upsert(outcome.conflictCopy.toEntity())
+                                enqueueOutbox(userId, SyncEntityType.ANNOTATION, outcome.conflictCopy.id, docId, SyncOperation.UPSERT)
                             }
                         }
                     }
-            }
-            launch {
-                remote.observeBookmarks(userId, docId)
-                    .resilientObserve("bookmarks/$docId")
-                    .collect { remoteList ->
-                        for (rb in remoteList) {
-                            val local = bookmarkDao.getById(rb.id)?.toDomain()
-                            val pending = outboxDao.hasPending(userId, SyncEntityType.BOOKMARK, rb.id)
-                            val resolved = ConflictResolver.resolveBookmark(local, rb, pending)
-                            bookmarkDao.upsert(resolved.toEntity())
-                        }
+                }
+        }
+        launch {
+            remote.observeBookmarks(userId, docId)
+                .resilientObserve("bookmarks/$docId")
+                .collect { remoteList ->
+                    if (documentDao.getById(docId)?.syncPaused == true) return@collect
+                    for (rb in remoteList) {
+                        val local = bookmarkDao.getById(rb.id)?.toDomain()
+                        val pending = outboxDao.hasPending(userId, SyncEntityType.BOOKMARK, rb.id)
+                        val resolved = ConflictResolver.resolveBookmark(local, rb, pending)
+                        bookmarkDao.upsert(resolved.toEntity())
                     }
-            }
+                }
         }
     }
 
@@ -356,10 +435,26 @@ class SyncCoordinator(
         scope.launch {
             val authorized = fileStorage.isAuthorized()
             _driveAuthorized.value = authorized
+            if (!authorized) {
+                _driveStorageQuota.value = null
+            } else {
+                refreshDriveQuota()
+            }
             val uid = activeUserId
             if (authorized && uid != null) {
                 syncNow(uid)
             }
+        }
+    }
+
+    suspend fun refreshDriveQuota() {
+        if (!connectivityObserver.readCurrentState().isOnline) return
+        if (!fileStorage.isAuthorized()) {
+            _driveStorageQuota.value = null
+            return
+        }
+        fileStorage.getStorageQuota().onSuccess { quota ->
+            _driveStorageQuota.value = quota
         }
     }
 
@@ -443,10 +538,6 @@ class SyncCoordinator(
                     }
                 )
                 documentDao.upsert(attached.toEntity())
-                if (attached.driveFileId.isNullOrBlank()) {
-                    enqueueOutbox(userId, SyncEntityType.DOCUMENT_BINARY, attached.id, attached.id, SyncOperation.UPLOAD_PDF)
-                    scheduleSyncFlush(userId)
-                }
                 return ImportPdfOutcome.Deduplicated(attached)
             } else {
                 if (localFile.absolutePath != existingByHash.localFilePath) {
@@ -476,13 +567,62 @@ class SyncCoordinator(
             version = 1L,
             updatedAtClientMs = System.currentTimeMillis(),
             updatedByDeviceId = currentDeviceId,
-            deleted = false
+            deleted = false,
+            syncPaused = false
         )
         documentDao.upsert(doc.toEntity())
+        // Do NOT enqueue DOCUMENT_BINARY on import — uploading the PDF file to Google Drive is user-initiated.
         enqueueOutbox(userId, SyncEntityType.DOCUMENT, doc.id, doc.id, SyncOperation.UPSERT)
-        enqueueOutbox(userId, SyncEntityType.DOCUMENT_BINARY, doc.id, doc.id, SyncOperation.UPLOAD_PDF)
-        scheduleSyncFlush(userId)
+        scheduleSyncFlush(userId, doc.id)
         return ImportPdfOutcome.Imported(doc)
+    }
+
+    suspend fun toggleDocumentSyncPaused(docId: String): Result<Boolean> {
+        val current = documentDao.getById(docId)?.toDomain()
+            ?: return Result.failure(IllegalStateException("Document not found."))
+        val nextPaused = !current.syncPaused
+        val updated = current.copy(
+            syncPaused = nextPaused,
+            version = current.version + 1L,
+            updatedAtClientMs = System.currentTimeMillis(),
+            updatedByDeviceId = currentDeviceId
+        )
+        documentDao.upsert(updated.toEntity())
+        val pushRes = if (connectivityObserver.readCurrentState().isOnline) {
+            remote.upsertDocument(updated)
+        } else {
+            Result.failure(IllegalStateException("Offline"))
+        }
+        if (pushRes.isFailure) {
+            enqueueOutbox(
+                userId = updated.userId,
+                entityType = SyncEntityType.DOCUMENT,
+                entityId = updated.id,
+                documentId = updated.id,
+                operation = SyncOperation.UPSERT_PAUSE_STATE
+            )
+        } else if (!nextPaused) {
+            outboxDao.deleteForEntity(updated.userId, SyncEntityType.DOCUMENT, updated.id)
+        }
+        if (!nextPaused) {
+            scheduleSyncFlush(current.userId)
+        }
+        return Result.success(nextPaused)
+    }
+
+    suspend fun toggleFavorite(docId: String): Result<Boolean> {
+        val current = documentDao.getById(docId)?.toDomain()
+            ?: return Result.failure(IllegalStateException("Document not found."))
+        val updated = current.copy(
+            favorite = !current.favorite,
+            version = current.version + 1L,
+            updatedAtClientMs = System.currentTimeMillis(),
+            updatedByDeviceId = currentDeviceId
+        )
+        documentDao.upsert(updated.toEntity())
+        enqueueOutbox(updated.userId, SyncEntityType.DOCUMENT, updated.id, updated.id, SyncOperation.UPSERT)
+        scheduleSyncFlush(updated.userId, updated.id)
+        return Result.success(updated.favorite)
     }
 
     suspend fun renameDocument(doc: PdfDoc, newTitle: String) {
@@ -494,7 +634,7 @@ class SyncCoordinator(
         )
         documentDao.upsert(updated.toEntity())
         enqueueOutbox(updated.userId, SyncEntityType.DOCUMENT, updated.id, updated.id, SyncOperation.UPSERT)
-        scheduleSyncFlush(updated.userId)
+        scheduleSyncFlush(updated.userId, updated.id)
     }
 
     suspend fun moveDocument(doc: PdfDoc, targetFolderId: String?) {
@@ -506,7 +646,7 @@ class SyncCoordinator(
         )
         documentDao.upsert(updated.toEntity())
         enqueueOutbox(updated.userId, SyncEntityType.DOCUMENT, updated.id, updated.id, SyncOperation.UPSERT)
-        scheduleSyncFlush(updated.userId)
+        scheduleSyncFlush(updated.userId, updated.id)
     }
 
     suspend fun deleteDocument(doc: PdfDoc) {
@@ -518,7 +658,7 @@ class SyncCoordinator(
         )
         documentDao.upsert(tomb.toEntity())
         enqueueOutbox(tomb.userId, SyncEntityType.DOCUMENT, tomb.id, tomb.id, SyncOperation.DELETE)
-        scheduleSyncFlush(tomb.userId)
+        scheduleSyncFlush(tomb.userId, tomb.id)
     }
 
     suspend fun updateReadingProgress(
@@ -537,6 +677,18 @@ class SyncCoordinator(
         ) {
             return
         }
+        if (current.syncPaused) {
+            // Keep reading progress local without syncing while syncing is paused for this PDF
+            documentDao.upsert(
+                current.copy(
+                    lastReadPage = lastReadPage.coerceAtLeast(0),
+                    lastZoomScale = clampedZoom,
+                    scrollMode = scrollMode,
+                    rotationDegrees = rotationDegrees
+                ).toEntity()
+            )
+            return
+        }
         val updated = current.copy(
             lastReadPage = lastReadPage.coerceAtLeast(0),
             lastZoomScale = clampedZoom,
@@ -548,7 +700,7 @@ class SyncCoordinator(
         )
         documentDao.upsert(updated.toEntity())
         enqueueOutbox(updated.userId, SyncEntityType.DOCUMENT, updated.id, updated.id, SyncOperation.UPSERT)
-        scheduleDebouncedSyncFlush(updated.userId, delayMs = 900L)
+        scheduleDebouncedSyncFlush(updated.userId, delayMs = 900L, docId = updated.id)
     }
 
     suspend fun saveAnnotation(annotation: PdfAnnotation) {
@@ -562,7 +714,7 @@ class SyncCoordinator(
         )
         annotationDao.upsert(updated.toEntity())
         enqueueOutbox(updated.userId, SyncEntityType.ANNOTATION, updated.id, updated.documentId, SyncOperation.UPSERT)
-        scheduleDebouncedSyncFlush(updated.userId, delayMs = 600L)
+        scheduleDebouncedSyncFlush(updated.userId, delayMs = 600L, docId = updated.documentId)
     }
 
     suspend fun deleteAnnotation(annotation: PdfAnnotation) {
@@ -575,7 +727,7 @@ class SyncCoordinator(
         )
         annotationDao.upsert(tomb.toEntity())
         enqueueOutbox(tomb.userId, SyncEntityType.ANNOTATION, tomb.id, tomb.documentId, SyncOperation.DELETE)
-        scheduleDebouncedSyncFlush(tomb.userId, delayMs = 400L)
+        scheduleDebouncedSyncFlush(tomb.userId, delayMs = 400L, docId = tomb.documentId)
     }
 
     suspend fun saveBookmark(bookmark: Bookmark) {
@@ -589,7 +741,7 @@ class SyncCoordinator(
         )
         bookmarkDao.upsert(updated.toEntity())
         enqueueOutbox(updated.userId, SyncEntityType.BOOKMARK, updated.id, updated.documentId, SyncOperation.UPSERT)
-        scheduleSyncFlush(updated.userId)
+        scheduleSyncFlush(updated.userId, updated.documentId)
     }
 
     suspend fun deleteBookmark(bookmark: Bookmark) {
@@ -602,7 +754,7 @@ class SyncCoordinator(
         )
         bookmarkDao.upsert(tomb.toEntity())
         enqueueOutbox(tomb.userId, SyncEntityType.BOOKMARK, tomb.id, tomb.documentId, SyncOperation.DELETE)
-        scheduleSyncFlush(tomb.userId)
+        scheduleSyncFlush(tomb.userId, tomb.documentId)
     }
 
     suspend fun updatePreferences(prefs: ReadingPreferences) {
@@ -618,13 +770,49 @@ class SyncCoordinator(
     }
 
     suspend fun ensurePdfDownloaded(doc: PdfDoc): Result<File> {
-        val existingPath = doc.localFilePath?.let { File(it) }
+        var latestDoc = documentDao.getById(doc.id)?.toDomain() ?: doc
+        val existingPath = latestDoc.localFilePath?.let { File(it) }
         if (existingPath != null && existingPath.exists() && existingPath.length() > 0L) {
             return Result.success(existingPath)
         }
-        val driveId = doc.driveFileId
+
+        var driveId = latestDoc.driveFileId
+        val net = connectivityObserver.readCurrentState()
+        if (driveId.isNullOrBlank() && net.isOnline) {
+            // Check latest remote Firestore metadata first in case driveFileId just arrived
+            remote.fetchAllDocuments(latestDoc.userId).onSuccess { remoteDocs ->
+                val remoteMatch = remoteDocs.firstOrNull { it.id == latestDoc.id }
+                if (remoteMatch?.driveFileId != null) {
+                    driveId = remoteMatch.driveFileId
+                    latestDoc = latestDoc.copy(driveFileId = driveId, downloadState = DownloadState.CLOUD_ONLY)
+                    documentDao.upsert(latestDoc.toEntity())
+                }
+            }
+        }
+
+        if (driveId.isNullOrBlank() && net.isOnline) {
+            if (!fileStorage.isAuthorized()) {
+                return Result.failure(
+                    DriveAuthRequiredException("Connect Google Drive to check if \"${latestDoc.title}\" is available on Google Drive.")
+                )
+            }
+            val foundDriveId = fileStorage.findPdfByHash(latestDoc.contentHash).getOrNull()
+                ?: fileStorage.findPdfByName("${latestDoc.id}_${latestDoc.title}.pdf").getOrNull()
+                ?: fileStorage.findPdfByName("${latestDoc.title}.pdf").getOrNull()
+            if (!foundDriveId.isNullOrBlank()) {
+                driveId = foundDriveId
+                latestDoc = latestDoc.copy(driveFileId = foundDriveId, downloadState = DownloadState.CLOUD_ONLY)
+                documentDao.upsert(latestDoc.toEntity())
+                if (!latestDoc.syncPaused) {
+                    enqueueOutbox(latestDoc.userId, SyncEntityType.DOCUMENT, latestDoc.id, latestDoc.id, SyncOperation.UPSERT)
+                }
+            }
+        }
+
+        val resolvedDriveId = driveId
             ?: return Result.failure(IllegalStateException("This PDF exists only on another device and has not been uploaded to Google Drive yet."))
-        return downloadPdfFromDrive(doc, driveId)
+
+        return downloadPdfFromDrive(latestDoc, resolvedDriveId)
     }
 
     suspend fun uploadDocumentToDrive(docId: String): Result<Unit> = syncMutex.withLock {
@@ -632,6 +820,9 @@ class SyncCoordinator(
             ?: return Result.failure(IllegalStateException("Document not found."))
         if (doc.deleted) {
             return Result.failure(IllegalStateException("Document has been deleted."))
+        }
+        if (doc.syncPaused) {
+            return Result.failure(IllegalStateException("Syncing is paused for \"${doc.title}\". Resume syncing first to upload to Google Drive."))
         }
         if (!doc.driveFileId.isNullOrBlank()) {
             return Result.success(Unit)
@@ -675,6 +866,7 @@ class SyncCoordinator(
                 documentDao.upsert(updated.toEntity())
                 outboxDao.deleteForEntity(doc.userId, SyncEntityType.DOCUMENT_BINARY, doc.id)
                 val metaResult = remote.upsertDocument(updated)
+                refreshDriveQuota()
                 if (metaResult.isFailure) {
                     enqueueOutbox(doc.userId, SyncEntityType.DOCUMENT, updated.id, updated.id, SyncOperation.UPSERT)
                     val err = metaResult.exceptionOrNull()
@@ -704,6 +896,7 @@ class SyncCoordinator(
     }
 
     private suspend fun downloadPdfIfPermitted(doc: PdfDoc) {
+        if (doc.syncPaused) return
         val prefs = preferencesDao.get(doc.userId)?.toDomain() ?: ReadingPreferences(doc.userId)
         val net = connectivityObserver.readCurrentState()
         if (!net.isOnline) return
@@ -764,16 +957,18 @@ class SyncCoordinator(
         )
     }
 
-    private fun scheduleDebouncedSyncFlush(userId: String, delayMs: Long) {
+    private fun scheduleDebouncedSyncFlush(userId: String, delayMs: Long, docId: String? = null) {
         debouncedFlushJob?.cancel()
         debouncedFlushJob = scope.launch {
             delay(delayMs)
+            if (docId != null && documentDao.getById(docId)?.syncPaused == true) return@launch
             syncNow(userId)
         }
     }
 
-    private fun scheduleSyncFlush(userId: String) {
+    private fun scheduleSyncFlush(userId: String, docId: String? = null) {
         scope.launch {
+            if (docId != null && documentDao.getById(docId)?.syncPaused == true) return@launch
             syncNow(userId)
         }
     }
@@ -797,20 +992,6 @@ class SyncCoordinator(
         }
     }
 
-    private suspend fun enqueueStrandedLocalBinaries(userId: String) {
-        val docs = documentDao.getAllForUser(userId)
-        for (doc in docs) {
-            if (!doc.deleted &&
-                doc.driveFileId.isNullOrBlank() &&
-                !doc.localFilePath.isNullOrBlank() &&
-                File(doc.localFilePath).exists() &&
-                !outboxDao.hasPending(userId, SyncEntityType.DOCUMENT_BINARY, doc.id)
-            ) {
-                enqueueOutbox(userId, SyncEntityType.DOCUMENT_BINARY, doc.id, doc.id, SyncOperation.UPLOAD_PDF)
-            }
-        }
-    }
-
     suspend fun syncNow(userId: String): Result<Unit> = syncMutex.withLock {
         val prefs = preferencesDao.get(userId)?.toDomain() ?: ReadingPreferences(userId)
         val net = connectivityObserver.readCurrentState()
@@ -831,12 +1012,21 @@ class SyncCoordinator(
 
         var anyError: Throwable? = null
         try {
-            // 0. Ensure any stranded local-only PDFs (e.g. from pre-auth sessions) are queued before push
-            enqueueStrandedLocalBinaries(userId)
+            if (driveAuthorizedNow) {
+                refreshDriveQuota()
+            } else {
+                _driveStorageQuota.value = null
+            }
 
-            // 1. Push all queued local outbox items first so offline edits reach the cloud
+            // 1. Push all queued local outbox items (skipping paused PDFs, except pause-state toggles)
             val pending = outboxDao.getPendingForUser(userId)
             for (op in pending) {
+                val targetDocId = op.documentId
+                val isPauseStateOp = op.entityType == SyncEntityType.DOCUMENT &&
+                    op.operation == SyncOperation.UPSERT_PAUSE_STATE
+                if (targetDocId != null && !isPauseStateOp && documentDao.getById(targetDocId)?.syncPaused == true) {
+                    continue
+                }
                 if (op.entityType == SyncEntityType.DOCUMENT_BINARY && !_driveAuthorized.value) {
                     // Wait cleanly until the user connects Google Drive App Folder instead of looping errors
                     continue
@@ -880,16 +1070,22 @@ class SyncCoordinator(
                 val remoteDocIds = remoteDocs.map { it.id }.toSet()
                 for (rd in remoteDocs) {
                     val local = documentDao.getById(rd.id)?.toDomain()
+                    if (local?.syncPaused == true) {
+                        val remoteResumed = !rd.syncPaused &&
+                            (rd.version > local.version ||
+                                (rd.version == local.version && rd.updatedAtClientMs > local.updatedAtClientMs))
+                        if (!remoteResumed) continue
+                    }
                     val hasPending = outboxDao.hasPending(userId, SyncEntityType.DOCUMENT, rd.id)
                     val resolved = ConflictResolver.resolveDocument(local, rd, hasPending)
                     documentDao.upsert(resolved.toEntity())
-                    if (!resolved.deleted) {
+                    if (!resolved.deleted && !resolved.syncPaused) {
                         pullDocumentDetails(userId, resolved.id)
                     }
                 }
-                // Re-push any local non-deleted docs & their notes missing from Firestore
+                // Re-push any non-paused local non-deleted docs & their notes missing from Firestore
                 for (ld in documentDao.getAllForUser(userId)) {
-                    if (!ld.deleted && ld.id !in remoteDocIds) {
+                    if (!ld.deleted && !ld.syncPaused && ld.id !in remoteDocIds) {
                         val docDomain = ld.toDomain()
                         if (!outboxDao.hasPending(userId, SyncEntityType.DOCUMENT, ld.id)) {
                             enqueueOutbox(userId, SyncEntityType.DOCUMENT, ld.id, ld.id, SyncOperation.UPSERT)
@@ -916,6 +1112,20 @@ class SyncCoordinator(
                     }
                 }
             }.onFailure { if (it is CancellationException) throw it; anyError = anyError ?: it }
+
+            // Pull reading preferences snapshot so background syncs also apply remote settings
+            try {
+                withTimeoutOrNull(2000L) { remote.observePreferences(userId).firstOrNull() }?.let { remotePrefs ->
+                    val local = preferencesDao.get(userId)?.toDomain()
+                    val pending = outboxDao.hasPending(userId, SyncEntityType.PREFERENCES, userId)
+                    val resolved = ConflictResolver.resolvePreferences(local, remotePrefs, pending)
+                    preferencesDao.upsert(resolved.toEntity())
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Non-fatal: real-time listener will reconcile when active
+            }
 
             // 3. Register / heartbeat this device in connected devices list
             val now = System.currentTimeMillis()
@@ -946,7 +1156,10 @@ class SyncCoordinator(
                 _lastError.value = anyError.localizedMessage ?: "Sync partially failed"
                 _syncPhase.value = SyncPhase.SYNC_FAILED
                 val remaining = outboxDao.getPendingForUser(userId)
-                val hasActionablePending = remaining.any { it.entityType != SyncEntityType.DOCUMENT_BINARY || _driveAuthorized.value }
+                val hasActionablePending = remaining.any { op ->
+                    val paused = op.documentId?.let { documentDao.getById(it)?.syncPaused } == true
+                    !paused && (op.entityType != SyncEntityType.DOCUMENT_BINARY || _driveAuthorized.value)
+                }
                 if (hasActionablePending) {
                     enqueueBackgroundWorker(userId, prefs.wifiOnlySync)
                 }

@@ -52,7 +52,9 @@ data class DocumentEntity(
     val version: Long,
     val updatedAtClientMs: Long,
     val updatedByDeviceId: String,
-    val deleted: Boolean
+    val deleted: Boolean,
+    val syncPaused: Boolean = false,
+    val favorite: Boolean = false
 )
 
 @Entity(
@@ -101,6 +103,8 @@ data class ReadingPreferencesEntity(
     val wifiOnlySync: Boolean,
     val autoDownloadCloudPdfs: Boolean,
     val darkStudyTheme: Boolean,
+    val openMultipleWindows: Boolean = false,
+    val extendedScreenOn: Boolean = false,
     val customPaletteJson: String?,
     val version: Long,
     val updatedAtClientMs: Long,
@@ -143,6 +147,7 @@ object SyncEntityType {
 
 object SyncOperation {
     const val UPSERT = "UPSERT"
+    const val UPSERT_PAUSE_STATE = "UPSERT_PAUSE_STATE"
     const val DELETE = "DELETE"
     const val UPLOAD_PDF = "UPLOAD_PDF"
 }
@@ -188,7 +193,9 @@ fun DocumentEntity.toDomain() = PdfDoc(
     version = version,
     updatedAtClientMs = updatedAtClientMs,
     updatedByDeviceId = updatedByDeviceId,
-    deleted = deleted
+    deleted = deleted,
+    syncPaused = syncPaused,
+    favorite = favorite
 )
 
 fun PdfDoc.toEntity() = DocumentEntity(
@@ -210,7 +217,9 @@ fun PdfDoc.toEntity() = DocumentEntity(
     version = version,
     updatedAtClientMs = updatedAtClientMs,
     updatedByDeviceId = updatedByDeviceId,
-    deleted = deleted
+    deleted = deleted,
+    syncPaused = syncPaused,
+    favorite = favorite
 )
 
 fun AnnotationEntity.toDomain() = PdfAnnotation(
@@ -280,6 +289,8 @@ fun ReadingPreferencesEntity.toDomain() = ReadingPreferences(
     wifiOnlySync = wifiOnlySync,
     autoDownloadCloudPdfs = autoDownloadCloudPdfs,
     darkStudyTheme = darkStudyTheme,
+    openMultipleWindows = openMultipleWindows,
+    extendedScreenOn = extendedScreenOn,
     customPaletteJson = customPaletteJson,
     version = version,
     updatedAtClientMs = updatedAtClientMs,
@@ -293,6 +304,8 @@ fun ReadingPreferences.toEntity() = ReadingPreferencesEntity(
     wifiOnlySync = wifiOnlySync,
     autoDownloadCloudPdfs = autoDownloadCloudPdfs,
     darkStudyTheme = darkStudyTheme,
+    openMultipleWindows = openMultipleWindows,
+    extendedScreenOn = extendedScreenOn,
     customPaletteJson = customPaletteJson,
     version = version,
     updatedAtClientMs = updatedAtClientMs,

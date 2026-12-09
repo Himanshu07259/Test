@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.FormatStrikethrough
 import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.HorizontalRule
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.StickyNote2
@@ -63,6 +65,7 @@ import com.example.ui.theme.DefaultAnnotationSwatches
 @Composable
 fun AnnotationDock(
     activeTool: AnnotationTool,
+    isZoomLocked: Boolean,
     penColorArgb: Long,
     penWidthNorm: Float,
     highlighterColorArgb: Long,
@@ -72,6 +75,7 @@ fun AnnotationDock(
     canUndo: Boolean,
     canRedo: Boolean,
     onSelectTool: (AnnotationTool) -> Unit,
+    onToggleZoomLock: () -> Unit,
     onPenColorChange: (Long) -> Unit,
     onPenWidthChange: (Float) -> Unit,
     onHighlighterColorChange: (Long) -> Unit,
@@ -198,6 +202,13 @@ fun AnnotationDock(
                         showToolOptions = false
                         onSelectTool(AnnotationTool.READ_PAN)
                     }
+                )
+                ToolButton(
+                    icon = if (isZoomLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
+                    label = if (isZoomLocked) "Unlock Zoom" else "Lock Zoom",
+                    selected = isZoomLocked,
+                    tag = "tool_zoom_lock",
+                    onClick = onToggleZoomLock
                 )
                 ToolButton(
                     icon = Icons.Filled.Draw,

@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -27,6 +29,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.AppContainer
+import com.example.MainActivity
 import com.example.auth.authStateFlow
 import com.example.auth.signOut
 import com.example.model.ReadingPreferences
@@ -48,7 +51,12 @@ private const val ROUTE_LIBRARY = "library"
 private const val ROUTE_READER = "reader/{docId}"
 
 @Composable
-fun ScholarInkApp(container: AppContainer) {
+fun ScholarInkApp(
+    container: AppContainer,
+    initialDocId: String? = null,
+    isStandaloneWindow: Boolean = false,
+    onFinishStandaloneWindow: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { lazy { CredentialManager.create(context) } }
@@ -93,20 +101,38 @@ fun ScholarInkApp(container: AppContainer) {
             }.collectAsStateWithLifecycle(initialValue = ReadingPreferences(userId = uid))
 
             LaunchedEffect(uid) {
-                container.syncCoordinator.startSession(uid)
+                container.syncCoordinator.acquireSession(uid)
             }
 
             DisposableEffect(uid) {
                 onDispose {
-                    container.syncCoordinator.stopSession()
+                    container.syncCoordinator.releaseSession(uid)
                 }
             }
 
             ScholarInkTheme(darkTheme = prefs.darkStudyTheme || systemDark) {
                 val navController = rememberNavController()
+                val startRoute = remember(initialDocId) {
+                    if (!initialDocId.isNullOrBlank()) {
+                        "reader/${URLEncoder.encode(initialDocId, "UTF-8")}"
+                    } else {
+                        ROUTE_LIBRARY
+                    }
+                }
+                LaunchedEffect(initialDocId) {
+                    if (!initialDocId.isNullOrBlank()) {
+                        val target = "reader/${URLEncoder.encode(initialDocId, "UTF-8")}"
+                        if (navController.currentBackStackEntry?.destination?.route != ROUTE_READER) {
+                            navController.navigate(target) {
+                                launchSingleTop = true
+                            }
+                        }
+                    }
+                }
+
                 NavHost(
                     navController = navController,
-                    startDestination = ROUTE_LIBRARY
+                    startDestination = startRoute
                 ) {
                     composable(ROUTE_LIBRARY) {
                         val libraryViewModel: LibraryViewModel = viewModel(
@@ -131,7 +157,18 @@ fun ScholarInkApp(container: AppContainer) {
                             },
                             onOpenDocument = { docId ->
                                 val encoded = URLEncoder.encode(docId, "UTF-8")
-                                navController.navigate("reader/$encoded")
+                                if (prefs.openMultipleWindows) {
+                                    val intent = Intent(context, MainActivity::class.java).apply {
+                                        action = Intent.ACTION_VIEW
+                                        data = Uri.parse("scholarink://document/$encoded")
+                                        putExtra(MainActivity.EXTRA_DOC_ID, docId)
+                                        putExtra(MainActivity.EXTRA_MULTI_WINDOW, true)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
+                                    }
+                                    context.startActivity(intent)
+                                } else {
+                                    navController.navigate("reader/$encoded")
+                                }
                             },
                             onSignOut = {
                                 signOut(
@@ -167,7 +204,14 @@ fun ScholarInkApp(container: AppContainer) {
                         )
                         ReaderScreen(
                             viewModel = readerViewModel,
-                            onBack = { navController.popBackStack() }
+                            isStandaloneWindow = isStandaloneWindow,
+                            onBack = {
+                                if (navController.previousBackStackEntry != null) {
+                                    navController.popBackStack()
+                                } else {
+                                    onFinishStandaloneWindow()
+                                }
+                            }
                         )
                     }
                 }

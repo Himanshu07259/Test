@@ -23,6 +23,7 @@ import com.example.model.AnnotationType
 import com.example.model.Bookmark
 import com.example.model.ConnectedDevice
 import com.example.model.DownloadState
+import com.example.model.DriveStorageQuota
 import com.example.model.Folder
 import com.example.model.NormPoint
 import com.example.model.NormRect
@@ -34,6 +35,7 @@ import com.example.model.SyncPhase
 import com.example.pdf.PdfDocumentManager
 import com.example.pdf.rotateNormalizedPoint
 import com.example.pdf.unrotateNormalizedPoint
+import com.example.viewmodel.FitPreset
 import com.example.viewmodel.ReaderViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -76,6 +78,8 @@ class MultiDeviceSyncTest {
     private lateinit var tempDirA: File
     private lateinit var tempDirB: File
 
+    private val createdCoordinators = mutableListOf<SyncCoordinator>()
+
     private val userId = "user_multi_device_test"
 
     @Before
@@ -105,6 +109,8 @@ class MultiDeviceSyncTest {
 
     @After
     fun tearDown() {
+        createdCoordinators.forEach { it.shutdown() }
+        createdCoordinators.clear()
         dbA.close()
         dbB.close()
         tempDirA.deleteRecursively()
@@ -126,7 +132,7 @@ class MultiDeviceSyncTest {
             connectivityObserver = ConnectivityObserver(context),
             pdfStorageDir = dir,
             thumbnailGenerator = { _, _ -> null }
-        )
+        ).also { createdCoordinators += it }
     }
 
     private fun writeSamplePdfFile(dir: File, name: String, content: String): File {
@@ -136,7 +142,7 @@ class MultiDeviceSyncTest {
     }
 
     @Test
-    fun `scenario 1 - PDF imported on Device A syncs to Device B and opens`() = runBlocking {
+    fun `scenario 1 - PDF imported on Device A stays local until uploaded, then syncs to Device B and opens`() = runBlocking {
         val syncA = createCoordinator(dbA, tempDirA)
         val syncB = createCoordinator(dbB, tempDirB)
 
@@ -152,9 +158,17 @@ class MultiDeviceSyncTest {
             folderId = null
         )
         assertTrue(outcome is ImportPdfOutcome.Imported)
+        val docA = (outcome as ImportPdfOutcome.Imported).document
         syncA.syncNow(userId)
 
-        // Device B syncs from cloud
+        // Importing alone must NOT auto-upload the PDF binary to Google Drive
+        assertEquals(null, syncA.observeDocument(docA.id).first()!!.driveFileId)
+        assertEquals(DownloadState.LOCAL_ONLY, syncA.observeDocument(docA.id).first()!!.downloadState)
+
+        // User explicitly chooses "Upload to Google Drive"
+        assertTrue(syncA.uploadDocumentToDrive(docA.id).isSuccess)
+
+        // Device B syncs from cloud and opens it
         syncB.syncNow(userId)
         val docsOnB = syncB.observeDocuments(userId).first()
         assertEquals(1, docsOnB.size)
@@ -431,7 +445,7 @@ class MultiDeviceSyncTest {
     }
 
     @Test
-    fun `scenario 11 - Firestore metadata and annotations sync when Drive is unauthorized then PDF uploads after connecting`() = runBlocking {
+    fun `scenario 11 - Firestore metadata and annotations sync without Drive then PDF uploads when user chooses`() = runBlocking {
         cloudDrive.authorized = false
         val syncA = createCoordinator(dbA, tempDirA)
         val syncB = createCoordinator(dbB, tempDirB)
@@ -458,22 +472,17 @@ class MultiDeviceSyncTest {
 
         val syncRes = syncA.syncNow(userId)
         assertTrue(syncRes.isSuccess)
+        assertTrue(dbA.syncOutboxDao().getPendingForUser(userId).isEmpty())
 
-        val remainingOps = dbA.syncOutboxDao().getPendingForUser(userId)
-        assertEquals(1, remainingOps.size)
-        assertEquals(SyncEntityType.DOCUMENT_BINARY, remainingOps.single().entityType)
-        assertEquals(0, remainingOps.single().retryCount)
-
-        // Device B sees metadata & annotation even before Drive is connected on A
+        // Device B sees metadata & annotation even before user uploads PDF to Drive
         syncB.syncNow(userId)
         syncB.pullDocumentDetails(userId, doc.id)
         assertEquals(1, syncB.observeDocuments(userId).first().size)
         assertEquals("Note synced without Drive", syncB.observeAnnotations(userId, doc.id).first().single().textContent)
 
-        // Now authorize Drive -> PDF binary uploads and becomes available on Device B
+        // Now authorize Drive and explicitly upload -> PDF becomes available on Device B
         cloudDrive.authorized = true
-        assertTrue(syncA.syncNow(userId).isSuccess)
-        assertTrue(dbA.syncOutboxDao().getPendingForUser(userId).isEmpty())
+        assertTrue(syncA.uploadDocumentToDrive(doc.id).isSuccess)
 
         syncB.syncNow(userId)
         val docB = syncB.observeDocument(doc.id).first()!!
@@ -482,7 +491,7 @@ class MultiDeviceSyncTest {
     }
 
     @Test
-    fun `scenario 12 - DOCUMENT_BINARY upload preserves concurrent reading progress version bumps`() = runBlocking {
+    fun `scenario 12 - Manual Drive upload preserves concurrent reading progress version bumps`() = runBlocking {
         val syncA = createCoordinator(dbA, tempDirA)
         val syncB = createCoordinator(dbB, tempDirB)
         val pdfA = writeSamplePdfFile(tempDirA, "concurrent.pdf", "Concurrent Edit PDF")
@@ -501,7 +510,8 @@ class MultiDeviceSyncTest {
             )
         }
 
-        assertTrue(syncA.syncNow(userId).isSuccess)
+        assertTrue(syncA.uploadDocumentToDrive(doc.id).isSuccess)
+        syncA.syncNow(userId)
         syncB.syncNow(userId)
         val docB = syncB.observeDocument(doc.id).first()!!
         assertNotNull(docB.driveFileId)
@@ -536,45 +546,28 @@ class MultiDeviceSyncTest {
     }
 
     @Test
-    fun `scenario 14 - Stranded local-only PDFs with empty outbox are automatically uploaded on syncNow`() = runBlocking {
+    fun `scenario 14 - Imported local PDFs never auto-upload to Drive during background syncNow`() = runBlocking {
         val syncA = createCoordinator(dbA, tempDirA)
         val syncB = createCoordinator(dbB, tempDirB)
-        val pdfA = writeSamplePdfFile(tempDirA, "stranded.pdf", "Biology Class Notes")
+        val pdfA = writeSamplePdfFile(tempDirA, "local_only.pdf", "Biology Class Notes")
 
         val doc = (syncA.registerImportedPdf(
-            userId, "Biology", "sha256_stranded_001122334455", pdfA.length(), 274, pdfA, null, null
+            userId, "Biology", "sha256_local_only_001122334455", pdfA.length(), 274, pdfA, null, null
         ) as ImportPdfOutcome.Imported).document
-        val note = PdfAnnotation(
-            id = "ann_stranded_1",
-            documentId = doc.id,
-            userId = userId,
-            pageIndex = 17,
-            type = AnnotationType.STICKY_NOTE,
-            colorArgb = 0xFFFDE047L,
-            strokeWidthNorm = 0.003f,
-            opacity = 1f,
-            payload = AnnotationPayload(bounds = NormRect(0.2f, 0.2f, 0.25f, 0.25f)),
-            textContent = "Page 18 note",
-            updatedByDeviceId = "tablet_a"
-        )
-        syncA.saveAnnotation(note)
 
-        // Simulate an empty outbox (e.g., from an earlier failed/cleared queue) while PDF & note sit locally
-        dbA.syncOutboxDao().getPendingForUser(userId).forEach {
-            dbA.syncOutboxDao().deleteByOpId(it.opId)
-        }
-        assertTrue(dbA.syncOutboxDao().getPendingForUser(userId).isEmpty())
-
+        assertFalse(dbA.syncOutboxDao().hasPending(userId, SyncEntityType.DOCUMENT_BINARY, doc.id))
         assertTrue(syncA.syncNow(userId).isSuccess)
-        val syncedDocA = syncA.observeDocument(doc.id).first()!!
-        assertNotNull(syncedDocA.driveFileId)
 
+        val docAfterSync = syncA.observeDocument(doc.id).first()!!
+        assertEquals(null, docAfterSync.driveFileId)
+        assertEquals(DownloadState.LOCAL_ONLY, docAfterSync.downloadState)
+
+        // Device B sees metadata, but cannot open because Drive does not have the file yet
         syncB.syncNow(userId)
-        syncB.pullDocumentDetails(userId, doc.id)
         val docB = syncB.observeDocument(doc.id).first()!!
-        assertEquals("Biology", docB.title)
-        assertNotNull(docB.driveFileId)
-        assertEquals("Page 18 note", syncB.observeAnnotations(userId, doc.id).first().single().textContent)
+        val openRes = syncB.ensurePdfDownloaded(docB)
+        assertTrue(openRes.isFailure)
+        assertTrue(openRes.exceptionOrNull()!!.message!!.contains("has not been uploaded to Google Drive yet"))
     }
 
     @Test
@@ -655,31 +648,369 @@ class MultiDeviceSyncTest {
             syncA.saveAnnotation(highlight)
             syncA.saveAnnotation(shape)
 
+            val vmStore = androidx.lifecycle.ViewModelStore()
             val vm = ReaderViewModel(
                 userId = userId,
                 docId = doc.id,
                 syncCoordinator = syncA,
                 pdfManager = PdfDocumentManager(context)
             )
-            vm.uiState.first { it.annotations.size == 2 }
+            vmStore.put("reader", vm)
+            try {
+                vm.uiState.first { it.annotations.size == 2 }
 
-            // Tapping highlight stays in READ_PAN and deleting it keeps READ_PAN
-            vm.selectAnnotationFromReader(highlight)
-            assertEquals(AnnotationTool.READ_PAN, vm.uiState.first().activeTool)
-            assertEquals(highlight.id, vm.uiState.first().selectedAnnotationId)
-            vm.deleteSelectedAnnotation()
-            val afterHlDelete = vm.uiState.first { it.selectedAnnotationId == null }
-            assertEquals(AnnotationTool.READ_PAN, afterHlDelete.activeTool)
+                // Tapping highlight stays in READ_PAN and deleting it keeps READ_PAN
+                vm.selectAnnotationFromReader(highlight)
+                assertEquals(AnnotationTool.READ_PAN, vm.uiState.first().activeTool)
+                assertEquals(highlight.id, vm.uiState.first().selectedAnnotationId)
+                vm.deleteSelectedAnnotation()
+                val afterHlDelete = vm.uiState.first { it.selectedAnnotationId == null }
+                assertEquals(AnnotationTool.READ_PAN, afterHlDelete.activeTool)
 
-            // Tapping shape from READ_PAN enters SELECT_MOVE temporarily, and deleting restores READ_PAN
-            vm.selectAnnotationFromReader(shape)
-            assertEquals(AnnotationTool.SELECT_MOVE, vm.uiState.first { it.activeTool == AnnotationTool.SELECT_MOVE }.activeTool)
-            vm.deleteSelectedAnnotation()
-            val afterShapeDelete = vm.uiState.first { it.selectedAnnotationId == null && it.activeTool == AnnotationTool.READ_PAN }
-            assertEquals(AnnotationTool.READ_PAN, afterShapeDelete.activeTool)
+                // Tapping shape from READ_PAN enters SELECT_MOVE temporarily, and deleting restores READ_PAN
+                vm.selectAnnotationFromReader(shape)
+                assertEquals(AnnotationTool.SELECT_MOVE, vm.uiState.first { it.activeTool == AnnotationTool.SELECT_MOVE }.activeTool)
+                vm.deleteSelectedAnnotation()
+                val afterShapeDelete = vm.uiState.first { it.selectedAnnotationId == null && it.activeTool == AnnotationTool.READ_PAN }
+                assertEquals(AnnotationTool.READ_PAN, afterShapeDelete.activeTool)
+            } finally {
+                vmStore.clear()
+            }
         } finally {
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun `scenario 18 - Opening unlinked cloud doc tries importing from Drive before showing unavailable error`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+        val pdfA = writeSamplePdfFile(tempDirA, "lookup.pdf", "Drive Lookup Content")
+        val hash = "sha256_drive_lookup_001122"
+        val doc = (syncA.registerImportedPdf(
+            userId, "Lookup Book", hash, pdfA.length(), 20, pdfA, null, null
+        ) as ImportPdfOutcome.Imported).document
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        // Upload directly to Drive without Device B knowing driveFileId yet
+        cloudDrive.uploadPdf(pdfA, "${doc.id}_Lookup Book.pdf", hash, null)
+
+        val docBBefore = syncB.observeDocument(doc.id).first()!!
+        assertEquals(null, docBBefore.driveFileId)
+
+        // Trying to open on Device B discovers the file on Drive by hash/name and downloads it!
+        val downloaded = syncB.ensurePdfDownloaded(docBBefore).getOrThrow()
+        assertTrue(downloaded.exists())
+        assertEquals(pdfA.readText(), downloaded.readText())
+        assertNotNull(syncB.observeDocument(doc.id).first()!!.driveFileId)
+    }
+
+    @Test
+    fun `scenario 19 - Google Drive storage quota populates SyncStatusUi when authorized`() = runBlocking {
+        cloudDrive.quota = DriveStorageQuota(
+            usedBytes = 2_500_000_000L,
+            limitBytes = 15_000_000_000L,
+            usedInDriveBytes = 1_200_000_000L
+        )
+        val syncA = createCoordinator(dbA, tempDirA)
+        syncA.startSession(userId)
+        try {
+            val status = syncA.syncStatus.first { it.driveAuthorized && it.driveStorageQuota != null }
+            val quota = requireNotNull(status.driveStorageQuota)
+            assertEquals(2_500_000_000L, quota.usedBytes)
+            assertEquals(15_000_000_000L, quota.limitBytes)
+        } finally {
+            syncA.stopSession()
+        }
+    }
+
+    @Test
+    fun `scenario 20 - Per-PDF pause syncing blocks only the paused PDF while others sync normally`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+        val pdf1 = writeSamplePdfFile(tempDirA, "paused.pdf", "Paused Doc")
+        val pdf2 = writeSamplePdfFile(tempDirA, "active.pdf", "Active Doc")
+
+        val docPaused = (syncA.registerImportedPdf(
+            userId, "Paused Doc", "sha256_paused_1", pdf1.length(), 10, pdf1, null, null
+        ) as ImportPdfOutcome.Imported).document
+        val docActive = (syncA.registerImportedPdf(
+            userId, "Active Doc", "sha256_active_2", pdf2.length(), 10, pdf2, null, null
+        ) as ImportPdfOutcome.Imported).document
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        // Pause syncing only on docPaused on Device A
+        assertTrue(syncA.toggleDocumentSyncPaused(docPaused.id).getOrThrow())
+
+        // Add annotations to BOTH docs on Device A
+        val pausedAnn = PdfAnnotation(
+            id = "ann_paused_1", documentId = docPaused.id, userId = userId, pageIndex = 0,
+            type = AnnotationType.STICKY_NOTE, colorArgb = 0xFFFDE047L, strokeWidthNorm = 0.003f,
+            opacity = 1f, payload = AnnotationPayload(bounds = NormRect(0.1f, 0.1f, 0.2f, 0.2f)),
+            textContent = "Should stay local while paused", updatedByDeviceId = "tablet_a"
+        )
+        val activeAnn = PdfAnnotation(
+            id = "ann_active_1", documentId = docActive.id, userId = userId, pageIndex = 0,
+            type = AnnotationType.STICKY_NOTE, colorArgb = 0xFF4ADE80L, strokeWidthNorm = 0.003f,
+            opacity = 1f, payload = AnnotationPayload(bounds = NormRect(0.2f, 0.2f, 0.3f, 0.3f)),
+            textContent = "Should sync immediately", updatedByDeviceId = "tablet_a"
+        )
+        syncA.saveAnnotation(pausedAnn)
+        syncA.saveAnnotation(activeAnn)
+        syncA.syncNow(userId)
+
+        // Device B pulls: sees activeAnn, does NOT see pausedAnn!
+        syncB.syncNow(userId)
+        syncB.pullDocumentDetails(userId, docPaused.id)
+        syncB.pullDocumentDetails(userId, docActive.id)
+        assertTrue(syncB.observeAnnotations(userId, docPaused.id).first().isEmpty())
+        assertEquals(1, syncB.observeAnnotations(userId, docActive.id).first().size)
+
+        // Uploading to Drive while paused is also blocked cleanly
+        assertTrue(syncA.uploadDocumentToDrive(docPaused.id).isFailure)
+
+        // Resuming on Device A unpauses Device B and syncs queued annotations
+        assertFalse(syncA.toggleDocumentSyncPaused(docPaused.id).getOrThrow())
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        syncB.pullDocumentDetails(userId, docPaused.id)
+        assertFalse(syncB.observeDocument(docPaused.id).first()!!.syncPaused)
+        assertEquals("Should stay local while paused", syncB.observeAnnotations(userId, docPaused.id).first().single().textContent)
+    }
+
+    @Test
+    fun `scenario 21 - exportFlattenedPdf handles invalid source safely and draws highlights and pen marks cleanly`() = runBlocking {
+        val pdfManager = PdfDocumentManager(context)
+        val missingRes = pdfManager.exportFlattenedPdf(File(tempDirA, "missing.pdf"), "Missing", emptyMap())
+        assertTrue(missingRes.isFailure)
+
+        val highlight = PdfAnnotation(
+            id = "exp_hl", documentId = "d1", userId = userId, pageIndex = 0,
+            type = AnnotationType.TEXT_HIGHLIGHT, colorArgb = 0xFFFDE047L, strokeWidthNorm = 0.0035f,
+            opacity = 0.42f, payload = AnnotationPayload(rects = listOf(NormRect(0.1f, 0.2f, 0.8f, 0.25f)))
+        )
+        val pen = PdfAnnotation(
+            id = "exp_pen", documentId = "d1", userId = userId, pageIndex = 0,
+            type = AnnotationType.FREEHAND_PEN, colorArgb = 0xFF1E293BL, strokeWidthNorm = 0.008f,
+            opacity = 1f, payload = AnnotationPayload(points = listOf(NormPoint(0.2f, 0.4f), NormPoint(0.6f, 0.5f)))
+        )
+        val note = PdfAnnotation(
+            id = "exp_note", documentId = "d1", userId = userId, pageIndex = 0,
+            type = AnnotationType.TEXT_NOTE, colorArgb = 0xFF60A5FAL, strokeWidthNorm = 0.003f,
+            opacity = 1f, payload = AnnotationPayload(bounds = NormRect(0.2f, 0.6f, 0.6f, 0.72f)),
+            textContent = "Exam tip\nSecond line"
+        )
+
+        val bmp = android.graphics.Bitmap.createBitmap(200, 300, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.WHITE)
+        val canvas = android.graphics.Canvas(bmp)
+        pdfManager.drawAnnotationsOnAndroidCanvas(canvas, 200f, 300f, listOf(highlight, pen, note))
+
+        var nonWhitePixels = 0
+        for (y in 0 until bmp.height step 2) {
+            for (x in 0 until bmp.width step 2) {
+                if (bmp.getPixel(x, y) != android.graphics.Color.WHITE) {
+                    nonWhitePixels++
+                }
+            }
+        }
+        assertTrue("Expected flattened annotations to draw onto exported page canvas", nonWhitePixels > 50)
+        bmp.recycle()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `scenario 22 - ReaderViewModel zoom lock freezes scale while keeping pages and annotations working`() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            val syncA = createCoordinator(dbA, tempDirA)
+            val pdfA = writeSamplePdfFile(tempDirA, "zoom_lock.pdf", "Zoom Lock")
+            val doc = (syncA.registerImportedPdf(
+                userId, "Zoom Lock", "sha256_zoom_lock_123", pdfA.length(), 10, pdfA, null, null
+            ) as ImportPdfOutcome.Imported).document
+
+            val vmStore = androidx.lifecycle.ViewModelStore()
+            val vm = ReaderViewModel(userId, doc.id, syncA, PdfDocumentManager(context))
+            vmStore.put("reader_zoom", vm)
+            try {
+                vm.uiState.first { it.document != null && !it.isLoadingPdf }
+                vm.updateZoomScale(2.0f)
+                assertEquals(2.0f, vm.uiState.first { it.zoomScale > 1.9f }.zoomScale, 0.01f)
+
+                vm.toggleZoomLock()
+                val locked = vm.uiState.first { it.isZoomLocked }
+                assertTrue(locked.isZoomLocked)
+
+                // Attempted zoom or fit-preset changes must be ignored while locked
+                vm.updateZoomScale(3.5f)
+                vm.setFitPreset(FitPreset.FIT_WIDTH)
+                assertEquals(2.0f, vm.uiState.first().zoomScale, 0.01f)
+
+                // Adding annotations and unlocking zoom continue working normally
+                vm.addFreehandStroke(0, listOf(NormPoint(0.1f, 0.1f), NormPoint(0.3f, 0.3f)), isHighlighter = false)
+                assertEquals(1, vm.uiState.first { it.annotations.isNotEmpty() }.annotations.size)
+
+                vm.toggleZoomLock()
+                assertFalse(vm.uiState.first { !it.isZoomLocked }.isZoomLocked)
+                vm.updateZoomScale(3.0f)
+                assertEquals(3.0f, vm.uiState.first { it.zoomScale > 2.9f }.zoomScale, 0.01f)
+            } finally {
+                vmStore.clear()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `scenario 23 - TextPage findNearestCharIndex ignores whitespace and respects line band`() {
+        val glyphs = listOf(
+            com.example.pdf.PdfGlyphBox(0, 'A', NormRect(0.10f, 0.10f, 0.15f, 0.13f)),
+            com.example.pdf.PdfGlyphBox(1, ' ', NormRect(0.10f, 0.10f, 0.15f, 0.13f)),
+            com.example.pdf.PdfGlyphBox(2, 'B', NormRect(0.20f, 0.10f, 0.25f, 0.13f)),
+            com.example.pdf.PdfGlyphBox(3, '\n', NormRect(0.20f, 0.10f, 0.25f, 0.13f)),
+            com.example.pdf.PdfGlyphBox(4, 'C', NormRect(0.10f, 0.20f, 0.15f, 0.23f))
+        )
+        val pageText = com.example.pdf.PdfPageTextData(0, "A B\nC", glyphs, emptyList())
+        assertEquals(2, pageText.findNearestCharIndex(0.22f, 0.115f))
+        assertEquals(4, pageText.findNearestCharIndex(0.12f, 0.215f))
+    }
+
+    @Test
+    fun `scenario 24 - Cross-device pause and resume propagates between devices`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+        val pdfA = writeSamplePdfFile(tempDirA, "shared_pause.pdf", "Shared Pause")
+        val doc = (syncA.registerImportedPdf(
+            userId, "Shared Pause", "sha256_shared_pause_1", pdfA.length(), 15, pdfA, null, null
+        ) as ImportPdfOutcome.Imported).document
+        syncA.uploadDocumentToDrive(doc.id)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        // Device A pauses syncing -> Device B receives syncPaused = true
+        assertTrue(syncA.toggleDocumentSyncPaused(doc.id).getOrThrow())
+        syncB.syncNow(userId)
+        assertTrue(syncB.observeDocument(doc.id).first()!!.syncPaused)
+
+        // While paused on Device B too, Device B cannot upload/sync annotations
+        assertTrue(syncB.uploadDocumentToDrive(doc.id).isFailure)
+        val queuedOnB = PdfAnnotation(
+            id = "ann_b_queued", documentId = doc.id, userId = userId, pageIndex = 1,
+            type = AnnotationType.STICKY_NOTE, colorArgb = 0xFFFDE047L, strokeWidthNorm = 0.003f,
+            opacity = 1f, payload = AnnotationPayload(bounds = NormRect(0.2f, 0.2f, 0.3f, 0.3f)),
+            textContent = "Created while paused on B", updatedByDeviceId = "tablet_b"
+        )
+        syncB.saveAnnotation(queuedOnB)
+        syncB.syncNow(userId)
+        syncA.pullDocumentDetails(userId, doc.id)
+        assertTrue(syncA.observeAnnotations(userId, doc.id).first().isEmpty())
+
+        // Device B resumes syncing -> Device A sees syncPaused = false and receives queued annotation
+        assertFalse(syncB.toggleDocumentSyncPaused(doc.id).getOrThrow())
+        syncB.syncNow(userId)
+        syncA.syncNow(userId)
+        syncA.pullDocumentDetails(userId, doc.id)
+        assertFalse(syncA.observeDocument(doc.id).first()!!.syncPaused)
+        assertEquals("Created while paused on B", syncA.observeAnnotations(userId, doc.id).first().single().textContent)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `scenario 25 - Library tabs separate local unuploaded, other devices, unsynced, and favorites while keeping All intact`() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            val syncA = createCoordinator(dbA, tempDirA)
+            val syncB = createCoordinator(dbB, tempDirB)
+            val vmStoreA = androidx.lifecycle.ViewModelStore()
+            val vmStoreB = androidx.lifecycle.ViewModelStore()
+            val vmA = com.example.viewmodel.LibraryViewModel(userId, syncA, PdfDocumentManager(context))
+            val vmB = com.example.viewmodel.LibraryViewModel(userId, syncB, PdfDocumentManager(context))
+            vmStoreA.put("lib_a", vmA)
+            vmStoreB.put("lib_b", vmB)
+            try {
+                // Device A imports a local PDF (NOT uploaded to Drive yet)
+                val pdfA = writeSamplePdfFile(tempDirA, "local_only.pdf", "Local Notes")
+                val doc = (syncA.registerImportedPdf(
+                    userId, "Local Notes", "sha256_local_only_tab", pdfA.length(), 12, pdfA, null, null
+                ) as ImportPdfOutcome.Imported).document
+                syncA.syncNow(userId)
+                syncB.syncNow(userId)
+
+                // Device A: appears in ALL and LOCAL_UNUPLOADED; absent from OTHER_DEVICES
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.ALL)
+                assertEquals(listOf(doc.id), vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.ALL && it.documents.any { d -> d.id == doc.id } }.documents.map { it.id })
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.LOCAL_UNUPLOADED)
+                assertEquals(listOf(doc.id), vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.LOCAL_UNUPLOADED }.documents.map { it.id })
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.OTHER_DEVICES)
+                assertTrue(vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.OTHER_DEVICES }.documents.isEmpty())
+
+                // Device B: absent from ALL and LOCAL_UNUPLOADED, visible under OTHER_DEVICES
+                vmB.setFilterOption(com.example.viewmodel.LibraryFilterOption.ALL)
+                assertTrue(vmB.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.ALL }.documents.none { it.id == doc.id })
+                vmB.setFilterOption(com.example.viewmodel.LibraryFilterOption.LOCAL_UNUPLOADED)
+                assertTrue(vmB.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.LOCAL_UNUPLOADED }.documents.isEmpty())
+                vmB.setFilterOption(com.example.viewmodel.LibraryFilterOption.OTHER_DEVICES)
+                assertEquals(listOf(doc.id), vmB.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.OTHER_DEVICES && it.documents.any { d -> d.id == doc.id } }.documents.map { it.id })
+
+                // Device A pauses syncing & marks favorite -> appears in UNSYNCED and FAVORITES while staying in ALL
+                syncA.toggleDocumentSyncPaused(doc.id)
+                vmA.toggleFavorite(doc)
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.UNSYNCED)
+                assertEquals(listOf(doc.id), vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.UNSYNCED && it.unsyncedDocIds.contains(doc.id) }.documents.map { it.id })
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.FAVORITES)
+                assertEquals(listOf(doc.id), vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.FAVORITES && it.documents.any { d -> d.favorite } }.documents.map { it.id })
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.ALL)
+                assertEquals(listOf(doc.id), vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.ALL && it.documents.any { d -> d.favorite } }.documents.map { it.id })
+
+                // Device A resumes and uploads PDF to Drive -> returns to Device B's ALL + FAVORITES tabs and leaves OTHER_DEVICES
+                syncA.toggleDocumentSyncPaused(doc.id)
+                syncA.uploadDocumentToDrive(doc.id)
+                syncA.syncNow(userId)
+                syncB.syncNow(userId)
+
+                vmB.setFilterOption(com.example.viewmodel.LibraryFilterOption.ALL)
+                assertEquals(listOf(doc.id), vmB.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.ALL && it.documents.any { d -> d.id == doc.id } }.documents.map { it.id })
+                vmB.setFilterOption(com.example.viewmodel.LibraryFilterOption.OTHER_DEVICES)
+                assertTrue(vmB.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.OTHER_DEVICES && it.documents.isEmpty() }.documents.isEmpty())
+                vmB.setFilterOption(com.example.viewmodel.LibraryFilterOption.FAVORITES)
+                assertEquals(listOf(doc.id), vmB.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.FAVORITES && it.documents.any { d -> d.id == doc.id } }.documents.map { it.id })
+            } finally {
+                vmStoreA.clear()
+                vmStoreB.clear()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `scenario 26 - ReadingPreferences openMultipleWindows and extendedScreenOn persist and sync across devices`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+
+        val updated = ReadingPreferences(
+            userId = userId,
+            defaultScrollMode = ScrollMode.VERTICAL_CONTINUOUS,
+            pageSpacingDp = 12,
+            wifiOnlySync = false,
+            autoDownloadCloudPdfs = true,
+            darkStudyTheme = false,
+            openMultipleWindows = true,
+            extendedScreenOn = true,
+            version = 2,
+            updatedAtClientMs = System.currentTimeMillis(),
+            updatedByDeviceId = "tablet_a"
+        )
+        syncA.updatePreferences(updated)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        val remoteB = syncB.observePreferences(userId).first()
+        assertTrue(remoteB.openMultipleWindows)
+        assertTrue(remoteB.extendedScreenOn)
     }
 }
 
@@ -728,7 +1059,8 @@ private class InMemoryCloudRemote : CloudSyncRemoteDataSource {
 
     override suspend fun upsertDocument(doc: PdfDoc): Result<Unit> {
         if (failWrites) return Result.failure(IllegalStateException("Offline"))
-        docs.value = docs.value + (doc.id to doc)
+        val cloudOnly = doc.copy(localFilePath = null, thumbnailPath = null)
+        docs.value = docs.value + (doc.id to cloudOnly)
         return Result.success(Unit)
     }
 
@@ -766,9 +1098,11 @@ private class InMemoryCloudRemote : CloudSyncRemoteDataSource {
 private class InMemoryDriveStorage : CloudFileStorageProvider {
     override val providerName: String = "Test Drive"
     var authorized: Boolean = true
+    var quota: DriveStorageQuota = DriveStorageQuota(usedBytes = 1_000_000L, limitBytes = 15_000_000_000L)
     var onBeforeUpload: (suspend () -> Unit)? = null
     private val blobsById = mutableMapOf<String, ByteArray>()
     private val idByHash = mutableMapOf<String, String>()
+    private val idByName = mutableMapOf<String, String>()
 
     override suspend fun isAuthorized(): Boolean = authorized
 
@@ -782,6 +1116,7 @@ private class InMemoryDriveStorage : CloudFileStorageProvider {
         val id = existingRemoteFileId ?: idByHash[contentHash] ?: "drive_${idByHash.size + 1}"
         blobsById[id] = localFile.readBytes()
         idByHash[contentHash] = id
+        idByName[remoteName] = id
         return Result.success(id)
     }
 
@@ -794,6 +1129,12 @@ private class InMemoryDriveStorage : CloudFileStorageProvider {
 
     override suspend fun findPdfByHash(contentHash: String): Result<String?> =
         Result.success(idByHash[contentHash])
+
+    override suspend fun findPdfByName(remoteName: String): Result<String?> =
+        Result.success(idByName[remoteName])
+
+    override suspend fun getStorageQuota(): Result<DriveStorageQuota> =
+        if (authorized) Result.success(quota) else Result.failure(DriveAuthRequiredException("Not authorized"))
 
     override suspend fun deletePdf(remoteFileId: String): Result<Unit> {
         blobsById.remove(remoteFileId)

@@ -49,7 +49,9 @@ data class TextSelectionState(
     val startCharIndex: Int,
     val endCharIndex: Int,
     val rects: List<NormRect>,
-    val selectedText: String
+    val selectedText: String,
+    val startHandleRect: NormRect? = rects.firstOrNull(),
+    val endHandleRect: NormRect? = rects.lastOrNull()
 )
 
 enum class FitPreset {
@@ -64,6 +66,7 @@ data class ReaderUiState(
     val pageCount: Int = 0,
     val currentPage: Int = 0,
     val zoomScale: Float = 1.0f, // 1.0f == Fit-to-Width minimum
+    val isZoomLocked: Boolean = false,
     val fitPreset: FitPreset = FitPreset.FIT_WIDTH,
     val scrollMode: ScrollMode = ScrollMode.VERTICAL_CONTINUOUS,
     val rotationDegrees: Int = 0,
@@ -87,6 +90,7 @@ data class ReaderUiState(
     val isSearching: Boolean = false,
     val searchResults: List<PdfSearchResult> = emptyList(),
     val activeSearchIndex: Int = 0,
+    val extendedScreenOn: Boolean = false,
     val syncStatus: SyncStatusUi = SyncStatusUi()
 )
 
@@ -101,6 +105,8 @@ class ReaderViewModel(
     private var textEngine: PdfTextEngine? = null
     private var localPdfFile: File? = null
     private var searchJob: Job? = null
+    private var selectionDragJob: Job? = null
+    private var selectionDragAnchorCharIndex: Int? = null
 
     private val undoStack = ArrayDeque<ReaderCommand>()
     private val redoStack = ArrayDeque<ReaderCommand>()
@@ -110,6 +116,7 @@ class ReaderViewModel(
     private val _loadError = MutableStateFlow<String?>(null)
     private val _currentPage = MutableStateFlow(0)
     private val _zoomScale = MutableStateFlow(1.0f)
+    private val _isZoomLocked = MutableStateFlow(false)
     private val _fitPreset = MutableStateFlow(FitPreset.FIT_WIDTH)
     private val _scrollMode = MutableStateFlow(ScrollMode.VERTICAL_CONTINUOUS)
     private val _rotationDegrees = MutableStateFlow(0)
@@ -170,7 +177,7 @@ class ReaderViewModel(
         _rotationDegrees
     ) { page, zoom, fit, mode, rot ->
         listOf(page, zoom, fit, mode, rot)
-    }.combine(_isFullscreen) { list, fs -> list to fs }
+    }.combine(combine(_isFullscreen, _isZoomLocked) { fs, locked -> fs to locked }) { list, flags -> list to flags }
 
     val uiState: StateFlow<ReaderUiState> = combine(
         syncCoordinator.observeDocument(docId),
@@ -195,7 +202,7 @@ class ReaderViewModel(
         @Suppress("UNCHECKED_CAST")
         val loadAndSel = arr[5] as List<Any?>
         @Suppress("UNCHECKED_CAST")
-        val vpPair = arr[6] as Pair<List<Any>, Boolean>
+        val vpPair = arr[6] as Pair<List<Any>, Pair<Boolean, Boolean>>
         @Suppress("UNCHECKED_CAST")
         val toolPair = arr[7] as Pair<List<Any>, Triple<Float, Float, Pair<Boolean, Boolean>>>
         @Suppress("UNCHECKED_CAST")
@@ -212,11 +219,12 @@ class ReaderViewModel(
             pageCount = renderSession?.pageCount ?: (doc?.pageCount ?: 0),
             currentPage = vp[0] as Int,
             zoomScale = vp[1] as Float,
+            isZoomLocked = vpPair.second.second,
             fitPreset = vp[2] as FitPreset,
             scrollMode = vp[3] as ScrollMode,
             rotationDegrees = vp[4] as Int,
             pageSpacingDp = prefs.pageSpacingDp,
-            isFullscreen = vpPair.second,
+            isFullscreen = vpPair.second.first,
             activeTool = tools[0] as AnnotationTool,
             penColorArgb = tools[1] as Long,
             penWidthNorm = tools[2] as Float,
@@ -235,6 +243,7 @@ class ReaderViewModel(
             isSearching = searchList[1] as Boolean,
             searchResults = searchList[2] as List<PdfSearchResult>,
             activeSearchIndex = searchList[3] as Int,
+            extendedScreenOn = prefs.extendedScreenOn,
             syncStatus = syncStatus
         )
     }.stateIn(
@@ -244,7 +253,7 @@ class ReaderViewModel(
     )
 
     init {
-        syncCoordinator.setActiveOpenDocument(userId, docId)
+        syncCoordinator.acquireOpenDocument(userId, docId)
         loadDocument()
     }
 
@@ -293,8 +302,8 @@ class ReaderViewModel(
                                 }
                             } catch (e: CancellationException) {
                                 throw e
-                            } catch (e: Exception) {
-                                _loadError.value = "Unable to open PDF (corrupted or unsupported format): ${e.localizedMessage}"
+                            } catch (t: Throwable) {
+                                _loadError.value = "Unable to open PDF (corrupted or unsupported format): ${t.localizedMessage ?: t.message}"
                                 _isLoadingPdf.value = false
                             }
                         },
@@ -341,6 +350,7 @@ class ReaderViewModel(
      * ReadEra-style zoom clamping: 1.0f (fit-to-width) is strictly enforced as the minimum zoom.
      */
     fun updateZoomScale(newScale: Float) {
+        if (_isZoomLocked.value) return
         val clamped = newScale.coerceIn(1.0f, 5.0f)
         if (kotlin.math.abs(_zoomScale.value - clamped) > 0.005f) {
             _zoomScale.value = clamped
@@ -348,7 +358,17 @@ class ReaderViewModel(
         }
     }
 
+    fun toggleZoomLock() {
+        val next = !_isZoomLocked.value
+        _isZoomLocked.value = next
+        val pct = (_zoomScale.value * 100f).toInt()
+        viewModelScope.launch {
+            _events.emit(if (next) "Zoom locked at $pct%" else "Zoom unlocked")
+        }
+    }
+
     fun setFitPreset(preset: FitPreset) {
+        if (_isZoomLocked.value) return
         _fitPreset.value = preset
         if (preset == FitPreset.FIT_WIDTH) {
             _zoomScale.value = 1.0f
@@ -409,6 +429,8 @@ class ReaderViewModel(
     // --- Text Selection & Edge-Style Highlighting ---
 
     fun startWordSelection(pageIndex: Int, normX: Float, normY: Float) {
+        selectionDragAnchorCharIndex = null
+        selectionDragJob?.cancel()
         viewModelScope.launch {
             val engine = textEngine ?: return@launch
             val pageText = engine.getPageText(pageIndex)
@@ -424,36 +446,67 @@ class ReaderViewModel(
                 startCharIndex = word.startCharIndex,
                 endCharIndex = word.endCharIndex,
                 rects = rects,
-                selectedText = text
+                selectedText = text,
+                startHandleRect = rects.firstOrNull(),
+                endHandleRect = rects.lastOrNull()
+            )
+        }
+    }
+
+    fun startSelectionHandleDrag(isStartHandle: Boolean) {
+        val current = _textSelection.value ?: return
+        selectionDragAnchorCharIndex = if (isStartHandle) current.endCharIndex else current.startCharIndex
+    }
+
+    fun endSelectionHandleDrag() {
+        selectionDragAnchorCharIndex = null
+        val current = _textSelection.value ?: return
+        val lo = minOf(current.startCharIndex, current.endCharIndex)
+        val hi = maxOf(current.startCharIndex, current.endCharIndex)
+        if (lo != current.startCharIndex || hi != current.endCharIndex) {
+            _textSelection.value = current.copy(
+                startCharIndex = lo,
+                endCharIndex = hi,
+                startHandleRect = current.rects.firstOrNull(),
+                endHandleRect = current.rects.lastOrNull()
             )
         }
     }
 
     fun updateSelectionHandle(isStartHandle: Boolean, normX: Float, normY: Float) {
         val current = _textSelection.value ?: return
-        viewModelScope.launch {
+        val fixedAnchor = selectionDragAnchorCharIndex
+            ?: if (isStartHandle) current.endCharIndex else current.startCharIndex
+        selectionDragJob?.cancel()
+        selectionDragJob = viewModelScope.launch {
             val engine = textEngine ?: return@launch
             val pageText = engine.getPageText(current.pageIndex)
             val targetIdx = pageText.findNearestCharIndex(normX, normY) ?: return@launch
-            val rawStart = if (isStartHandle) targetIdx else current.startCharIndex
-            val rawEnd = if (isStartHandle) current.endCharIndex else targetIdx
-            val lo = minOf(rawStart, rawEnd)
-            val hi = maxOf(rawStart, rawEnd)
+            val newStart = if (isStartHandle) targetIdx else fixedAnchor
+            val newEnd = if (isStartHandle) fixedAnchor else targetIdx
+            val lo = minOf(newStart, newEnd)
+            val hi = maxOf(newStart, newEnd)
             val rects = pageText.buildSelectionRects(lo, hi)
             val text = pageText.extractTextRange(lo, hi)
             if (rects.isNotEmpty()) {
+                val startRect = if (newStart <= newEnd) rects.firstOrNull() else rects.lastOrNull()
+                val endRect = if (newStart <= newEnd) rects.lastOrNull() else rects.firstOrNull()
                 _textSelection.value = TextSelectionState(
                     pageIndex = current.pageIndex,
-                    startCharIndex = lo,
-                    endCharIndex = hi,
+                    startCharIndex = newStart,
+                    endCharIndex = newEnd,
                     rects = rects,
-                    selectedText = text
+                    selectedText = text,
+                    startHandleRect = startRect,
+                    endHandleRect = endRect
                 )
             }
         }
     }
 
     fun clearTextSelection() {
+        selectionDragAnchorCharIndex = null
+        selectionDragJob?.cancel()
         _textSelection.value = null
     }
 
@@ -795,6 +848,23 @@ class ReaderViewModel(
         }
     }
 
+    fun toggleSyncPaused() {
+        val docTitle = uiState.value.document?.title ?: "PDF"
+        viewModelScope.launch {
+            syncCoordinator.toggleDocumentSyncPaused(docId).fold(
+                onSuccess = { paused ->
+                    _events.emit(
+                        if (paused) "Paused syncing for \"$docTitle\""
+                        else "Resumed syncing for \"$docTitle\""
+                    )
+                },
+                onFailure = { err ->
+                    _events.emit(err.localizedMessage ?: "Failed to update sync status")
+                }
+            )
+        }
+    }
+
     fun uploadToDrive() {
         viewModelScope.launch {
             _events.emit("Uploading PDF to Google Drive…")
@@ -806,9 +876,13 @@ class ReaderViewModel(
     }
 
     fun exportAnnotatedPdf(onComplete: (Result<File>) -> Unit) {
-        val file = localPdfFile ?: return
+        val file = localPdfFile ?: uiState.value.document?.localFilePath?.let { File(it) }?.takeIf { it.exists() }
+        if (file == null || !file.exists()) {
+            onComplete(Result.failure(IllegalStateException("Local PDF file is not available yet.")))
+            return
+        }
         val title = uiState.value.document?.title ?: "ScholarInk"
-        val byPage = uiState.value.annotations.groupBy { it.pageIndex }
+        val byPage = uiState.value.annotations.filter { !it.deleted }.groupBy { it.pageIndex }
         viewModelScope.launch {
             val res = pdfManager.exportFlattenedPdf(file, title, byPage)
             onComplete(res)
@@ -861,7 +935,7 @@ class ReaderViewModel(
 
     override fun onCleared() {
         super.onCleared()
-        syncCoordinator.setActiveOpenDocument(userId, null)
+        syncCoordinator.releaseOpenDocument(docId)
         renderSession?.close()
         renderSession = null
     }
