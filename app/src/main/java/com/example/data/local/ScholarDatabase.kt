@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ConnectedDeviceEntity::class,
         SyncOutboxEntity::class
     ],
-    version = 3,
+    version = 6,
     exportSchema = false
 )
 abstract class ScholarDatabase : RoomDatabase() {
@@ -48,6 +48,26 @@ abstract class ScholarDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE documents ADD COLUMN thumbnailBase64 TEXT")
+            }
+        }
+
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE documents ADD COLUMN hasOpened INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE documents ADD COLUMN sourceUri TEXT")
+                db.execSQL("ALTER TABLE documents ADD COLUMN sourceLocation TEXT")
+                db.execSQL("UPDATE documents SET hasOpened = 1 WHERE hasOpened = 0")
+            }
+        }
+
         fun getInstance(context: Context): ScholarDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -55,7 +75,7 @@ abstract class ScholarDatabase : RoomDatabase() {
                     ScholarDatabase::class.java,
                     "scholarink_offline.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }

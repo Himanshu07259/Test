@@ -76,6 +76,7 @@ service cloud.firestore {
              data.deleted is bool &&
              (!('syncPaused' in data) || data.syncPaused is bool) &&
              (!('favorite' in data) || data.favorite is bool) &&
+             (!('thumbnailBase64' in data) || (data.thumbnailBase64 is string && data.thumbnailBase64.size() <= 40000)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -159,7 +160,7 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(docId) &&
                          incoming().keys().hasAll(['userId', 'title', 'contentHash', 'fileSizeBytes', 'pageCount', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'folderId', 'title', 'contentHash', 'fileSizeBytes', 'pageCount', 'driveFileId', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'syncPaused', 'favorite', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'folderId', 'title', 'contentHash', 'fileSizeBytes', 'pageCount', 'driveFileId', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'syncPaused', 'favorite', 'thumbnailBase64', 'createdAt', 'updatedAt']) &&
                          isValidDocument(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(docId) &&
                          isValidDocument(incoming(), userId) &&
@@ -167,7 +168,7 @@ service cloud.firestore {
                          incoming().contentHash == existing().contentHash &&
                          incoming().createdAt == existing().createdAt &&
                          (
-                           incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'title', 'driveFileId', 'pageCount', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'syncPaused', 'favorite', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'title', 'driveFileId', 'pageCount', 'lastReadPage', 'lastZoomScale', 'scrollMode', 'rotationDegrees', 'version', 'updatedAtClientMs', 'updatedByDeviceId', 'deleted', 'syncPaused', 'favorite', 'thumbnailBase64', 'updatedAt'])
                          );
         allow delete: if isOwner(userId) && isValidId(docId);
 

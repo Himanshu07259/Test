@@ -158,7 +158,10 @@ class DriveAuthorizationHelper(private val appContext: Context) {
     @Volatile
     private var cachedTokenTimestampMs: Long = 0L
 
-    private val driveScope = Scope("https://www.googleapis.com/auth/drive.appdata")
+    private val driveScopes = listOf(
+        Scope("https://www.googleapis.com/auth/drive.file"),
+        Scope("https://www.googleapis.com/auth/drive.appdata")
+    )
 
     suspend fun getAccessTokenSilently(): String? {
         val now = System.currentTimeMillis()
@@ -168,7 +171,7 @@ class DriveAuthorizationHelper(private val appContext: Context) {
         }
         return try {
             val req = AuthorizationRequest.builder()
-                .setRequestedScopes(listOf(driveScope))
+                .setRequestedScopes(driveScopes)
                 .build()
             val result = Identity.getAuthorizationClient(appContext).authorize(req).await()
             if (!result.hasResolution() && !result.accessToken.isNullOrBlank()) {
@@ -192,7 +195,7 @@ class DriveAuthorizationHelper(private val appContext: Context) {
     ): Result<String?> {
         return try {
             val req = AuthorizationRequest.builder()
-                .setRequestedScopes(listOf(driveScope))
+                .setRequestedScopes(driveScopes)
                 .build()
             val result = Identity.getAuthorizationClient(activity).authorize(req).await()
             if (result.hasResolution()) {

@@ -7,6 +7,7 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class ScholarInkApplication : Application() {
@@ -18,11 +19,12 @@ class ScholarInkApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(applicationContext)
-        // Warm up PDFBox, Room, and Firebase off the main thread so first frame never stalls SurfaceSyncGroup.
+        // Warm up Firebase and Room off the main thread immediately; defer heavy PDFBox asset init until after the first frame settles.
         appInitScope.launch {
-            runCatching { PDFBoxResourceLoader.init(applicationContext) }
             runCatching { Firebase.auth.currentUser }
             runCatching { container.database }
+            delay(1500L)
+            runCatching { PDFBoxResourceLoader.init(applicationContext) }
         }
     }
 }

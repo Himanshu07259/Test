@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.graphics.Bitmap
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -24,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +40,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -47,16 +51,25 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import kotlinx.coroutines.withTimeoutOrNull
+import com.example.model.AnnotationPayload
 import com.example.model.AnnotationTool
 import com.example.model.AnnotationType
 import com.example.model.NormPoint
 import com.example.model.NormRect
 import com.example.model.PdfAnnotation
+import com.example.model.ReaderColorMode
 import com.example.pdf.rotateNormalizedPoint
 import com.example.pdf.unrotateNormalizedPoint
 import com.example.viewmodel.TextSelectionState
@@ -65,6 +78,8 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+private const val STICKY_NOTE_HOLD_TO_MOVE_MS = 1500L
+
 @Composable
 fun PdfPageSurface(
     pageIndex: Int,
@@ -72,6 +87,7 @@ fun PdfPageSurface(
     pageHeightPx: Int,
     renderZoomScale: Float,
     rotationDegrees: Int,
+    colorMode: ReaderColorMode = ReaderColorMode.DAY,
     activeTool: AnnotationTool,
     penColorArgb: Long,
     penWidthNorm: Float,
@@ -84,7 +100,7 @@ fun PdfPageSurface(
     selectedAnnotationId: String?,
     renderPage: suspend (Int, Int) -> Bitmap?,
     onTapPage: () -> Unit,
-    onDoubleTapPage: () -> Unit,
+    onDoubleTapPage: (Offset) -> Unit,
     onLongPressText: (Float, Float) -> Unit,
     onDragStartSelectionHandle: (Boolean) -> Unit = {},
     onUpdateSelectionHandle: (Boolean, Float, Float) -> Unit,
@@ -103,8 +119,16 @@ fun PdfPageSurface(
     val widthDp = with(density) { pageWidthPx.toDp() }
     val heightDp = with(density) { pageHeightPx.toDp() }
 
-    val targetRenderWidthPx = remember(pageWidthPx, renderZoomScale) {
-        (pageWidthPx * renderZoomScale.coerceAtMost(2.5f)).roundToInt().coerceIn(240, 2400)
+    val quantizedZoom = remember(renderZoomScale) {
+        when {
+            renderZoomScale <= 1.15f -> 1.0f
+            renderZoomScale <= 1.85f -> 1.6f
+            renderZoomScale <= 2.8f -> 2.4f
+            else -> 3.0f
+        }
+    }
+    val targetRenderWidthPx = remember(pageWidthPx, quantizedZoom) {
+        (pageWidthPx * quantizedZoom).roundToInt().coerceIn(240, 2600)
     }
 
     val pageBitmap by produceState<Bitmap?>(
@@ -113,14 +137,37 @@ fun PdfPageSurface(
         key2 = targetRenderWidthPx,
         key3 = rotationDegrees
     ) {
+        if (value != null) {
+            kotlinx.coroutines.delay(100)
+        }
         value = renderPage(pageIndex, targetRenderWidthPx)
     }
+    var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val liveStrokePoints = remember { mutableStateListOf<NormPoint>() }
     var liveShapeStart by remember { mutableStateOf<NormPoint?>(null) }
     var liveShapeEnd by remember { mutableStateOf<NormPoint?>(null) }
+    var draggingAnnId by remember(pageIndex) { mutableStateOf<String?>(null) }
+    var draggingPayload by remember(pageIndex) { mutableStateOf<AnnotationPayload?>(null) }
+    var draggingBaseVersion by remember(pageIndex) { mutableStateOf<Long?>(null) }
+    var draggingTrailNorm by remember(pageIndex) { mutableStateOf<List<NormPoint>>(emptyList()) }
+    var holdingStickyNoteId by remember(pageIndex) { mutableStateOf<String?>(null) }
+    var holdingStickyProgress by remember(pageIndex) { mutableStateOf(0f) }
+    val haptic = LocalHapticFeedback.current
+
+    LaunchedEffect(annotations, draggingAnnId, draggingBaseVersion) {
+        val id = draggingAnnId ?: return@LaunchedEffect
+        val match = annotations.firstOrNull { it.id == id && !it.deleted }
+        if (match == null || (draggingBaseVersion != null && match.version != draggingBaseVersion)) {
+            draggingAnnId = null
+            draggingPayload = null
+            draggingBaseVersion = null
+            draggingTrailNorm = emptyList()
+        }
+    }
 
     val currentAnnotations by rememberUpdatedState(annotations)
+    val currentSelectedAnnotationId by rememberUpdatedState(selectedAnnotationId)
     val currentOnTapPage by rememberUpdatedState(onTapPage)
     val currentOnDoubleTapPage by rememberUpdatedState(onDoubleTapPage)
     val currentOnLongPressText by rememberUpdatedState(onLongPressText)
@@ -133,12 +180,55 @@ fun PdfPageSurface(
     val currentOnResizeAnnotation by rememberUpdatedState(onResizeAnnotation)
     val currentOnEraseAt by rememberUpdatedState(onEraseAt)
 
+    val pageBackgroundColor = when (colorMode) {
+        ReaderColorMode.DAY -> Color.White
+        ReaderColorMode.NIGHT -> Color(0xFF1E1F22)
+        ReaderColorMode.NIGHT_CONTRAST -> Color.Black
+        ReaderColorMode.WARM -> Color(0xFFFBF2D8)
+    }
+    val pdfColorFilter = remember(colorMode) {
+        when (colorMode) {
+            ReaderColorMode.DAY -> null
+            ReaderColorMode.NIGHT -> ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        -0.725f, 0f, 0f, 0f, 215f,
+                        0f, -0.710f, 0f, 0f, 212f,
+                        0f, 0f, -0.671f, 0f, 205f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+            ReaderColorMode.NIGHT_CONTRAST -> ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        -1.35f, 0f, 0f, 0f, 300f,
+                        0f, -1.35f, 0f, 0f, 300f,
+                        0f, 0f, -1.35f, 0f, 300f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+            ReaderColorMode.WARM -> ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        1.0f, 0f, 0f, 0f, 0f,
+                        0f, 0.94f, 0f, 0f, 0f,
+                        0f, 0f, 0.78f, 0f, 0f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
+    }
+
     Box(
         modifier = modifier
             .width(widthDp)
             .height(heightDp)
+            .onGloballyPositioned { boxCoords = it }
             .shadow(3.dp, MaterialTheme.shapes.small)
-            .background(Color.White)
+            .background(pageBackgroundColor)
             .border(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         if (pageBitmap != null) {
@@ -146,6 +236,7 @@ fun PdfPageSurface(
                 bitmap = pageBitmap!!.asImageBitmap(),
                 contentDescription = "PDF page ${pageIndex + 1}",
                 contentScale = ContentScale.FillBounds,
+                colorFilter = pdfColorFilter,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -166,14 +257,51 @@ fun PdfPageSurface(
                 )
             }
 
-            // 2. Saved annotations
+            // 2. Saved annotations (with smooth live drag/resize preview)
+            val activeDragId = draggingAnnId
+            val activeDragPayload = draggingPayload
             for (ann in annotations) {
                 if (ann.deleted) continue
-                drawSavedAnnotation(
-                    ann = ann,
-                    rotationDegrees = rotationDegrees,
-                    isSelected = ann.id == selectedAnnotationId
-                )
+                if (ann.id == activeDragId && activeDragPayload != null) {
+                    if (draggingTrailNorm.size >= 2) {
+                        val trailPath = Path()
+                        val firstPt = rotateNormalizedPoint(draggingTrailNorm.first(), rotationDegrees)
+                        trailPath.moveTo(firstPt.x * size.width, firstPt.y * size.height)
+                        for (i in 1 until draggingTrailNorm.size) {
+                            val pt = rotateNormalizedPoint(draggingTrailNorm[i], rotationDegrees)
+                            trailPath.lineTo(pt.x * size.width, pt.y * size.height)
+                        }
+                        drawPath(
+                            path = trailPath,
+                            color = Color(0xFFB45309).copy(alpha = 0.45f),
+                            style = Stroke(
+                                width = 2.5f,
+                                cap = StrokeCap.Round,
+                                join = StrokeJoin.Round,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+                            )
+                        )
+                    }
+                    // Subtle faint ghost at initial position during active drag
+                    if (draggingTrailNorm.isNotEmpty()) {
+                        drawSavedAnnotation(
+                            ann = ann.copy(opacity = (ann.opacity * 0.25f).coerceAtLeast(0.08f)),
+                            rotationDegrees = rotationDegrees,
+                            isSelected = false
+                        )
+                    }
+                    drawSavedAnnotation(
+                        ann = ann.copy(payload = activeDragPayload),
+                        rotationDegrees = rotationDegrees,
+                        isSelected = true
+                    )
+                } else {
+                    drawSavedAnnotation(
+                        ann = ann,
+                        rotationDegrees = rotationDegrees,
+                        isSelected = ann.id == selectedAnnotationId
+                    )
+                }
             }
 
             // 3. Active Edge-style text selection
@@ -248,35 +376,98 @@ fun PdfPageSurface(
         annotations.filter {
             !it.deleted && (it.type == AnnotationType.STICKY_NOTE || it.type == AnnotationType.TEXT_NOTE)
         }.forEach { noteAnn ->
-            val bounds = rotateRect(noteAnn.payload.boundingBox(), rotationDegrees)
+            val livePayload = if (noteAnn.id == draggingAnnId && draggingPayload != null) {
+                draggingPayload!!
+            } else {
+                noteAnn.payload
+            }
+            val bounds = rotateRect(livePayload.boundingBox(), rotationDegrees)
             val xPx = (bounds.left * pageWidthPx).roundToInt()
             val yPx = (bounds.top * pageHeightPx).roundToInt()
             if (noteAnn.type == AnnotationType.STICKY_NOTE) {
-                Surface(
-                    onClick = { onTapExistingAnnotation(noteAnn) },
-                    shape = CircleShape,
-                    color = Color(noteAnn.colorArgb),
-                    shadowElevation = 3.dp,
+                val isDraggingThis = noteAnn.id == draggingAnnId
+                val isHoldingThis = noteAnn.id == holdingStickyNoteId && holdingStickyProgress > 0.06f
+                val ringColor = MaterialTheme.colorScheme.primary
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .offset { IntOffset(xPx, yPx) }
-                        .size(30.dp)
-                        .border(1.dp, Color(0xFF1F1B16).copy(alpha = 0.4f), CircleShape)
+                        .offset {
+                            val padPx = with(density) { 8.dp.roundToPx() }
+                            IntOffset(xPx - padPx, yPx - padPx)
+                        }
+                        .size(46.dp)
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Filled.StickyNote2,
-                            contentDescription = "Sticky note",
-                            tint = Color(0xFF1F1B16),
-                            modifier = Modifier.size(16.dp)
-                        )
+                    if (isHoldingThis) {
+                        Canvas(modifier = Modifier.size(42.dp)) {
+                            val strokeW = 3.dp.toPx()
+                            drawArc(
+                                color = ringColor.copy(alpha = 0.25f),
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                style = Stroke(width = strokeW)
+                            )
+                            drawArc(
+                                color = ringColor,
+                                startAngle = -90f,
+                                sweepAngle = 360f * holdingStickyProgress,
+                                useCenter = false,
+                                style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .graphicsLayer {
+                                val s = if (isDraggingThis) 1.24f else if (isHoldingThis) 1.08f else 1f
+                                scaleX = s
+                                scaleY = s
+                            }
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(noteAnn.colorArgb),
+                            shadowElevation = if (isDraggingThis) 8.dp else 3.dp,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .border(
+                                    width = if (isDraggingThis) 2.dp else 1.dp,
+                                    color = if (isDraggingThis) ringColor else Color(0xFF1F1B16).copy(alpha = 0.4f),
+                                    shape = CircleShape
+                                )
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.StickyNote2,
+                                    contentDescription = if (noteAnn.payload.images.isNotEmpty()) {
+                                        "Sticky note with attached images"
+                                    } else {
+                                        "Sticky note"
+                                    },
+                                    tint = Color(0xFF1F1B16),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        if (noteAnn.payload.images.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(9.dp)
+                                    .background(ringColor, CircleShape)
+                                    .border(1.dp, Color.White, CircleShape)
+                            )
+                        }
                     }
                 }
             } else {
+                val isDarkPage = colorMode == ReaderColorMode.NIGHT || colorMode == ReaderColorMode.NIGHT_CONTRAST
                 val boxW = with(density) { (bounds.width * pageWidthPx).coerceAtLeast(80f).toDp() }
                 Surface(
                     onClick = { onTapExistingAnnotation(noteAnn) },
                     shape = MaterialTheme.shapes.small,
-                    color = Color(noteAnn.colorArgb).copy(alpha = 0.18f),
+                    color = Color(noteAnn.colorArgb).copy(alpha = if (isDarkPage) 0.28f else 0.18f),
                     modifier = Modifier
                         .offset { IntOffset(xPx, yPx) }
                         .width(boxW)
@@ -284,7 +475,7 @@ fun PdfPageSurface(
                 ) {
                     Text(
                         text = noteAnn.textContent.orEmpty(),
-                        color = Color(0xFF1F1B16),
+                        color = if (isDarkPage) Color(0xFFF3F4F6) else Color(0xFF1F1B16),
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
@@ -317,7 +508,10 @@ fun PdfPageSurface(
                                         currentOnTapPage()
                                     }
                                 },
-                                onDoubleTap = { currentOnDoubleTapPage() },
+                                onDoubleTap = { offset ->
+                                    val windowPos = boxCoords?.localToWindow(offset) ?: Offset.Unspecified
+                                    currentOnDoubleTapPage(windowPos)
+                                },
                                 onLongPress = { offset ->
                                     val sx = (offset.x / size.width).coerceIn(0f, 1f)
                                     val sy = (offset.y / size.height).coerceIn(0f, 1f)
@@ -505,58 +699,278 @@ fun PdfPageSurface(
             }
 
             AnnotationTool.SELECT_MOVE -> {
+                val handleHitRadiusPx = with(density) { 22.dp.toPx() }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(pageIndex, rotationDegrees) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
+                                val safeW = size.width.coerceAtLeast(1).toFloat()
+                                val safeH = size.height.coerceAtLeast(1).toFloat()
                                 val downUnrot = unrotateNormalizedPoint(
                                     NormPoint(
-                                        (down.position.x / size.width).coerceIn(0f, 1f),
-                                        (down.position.y / size.height).coerceIn(0f, 1f)
+                                        (down.position.x / safeW).coerceIn(0f, 1f),
+                                        (down.position.y / safeH).coerceIn(0f, 1f)
                                     ),
                                     rotationDegrees
                                 )
-                                val selected = currentOnSelectAnnotationAt(downUnrot.x, downUnrot.y)
-                                down.consume()
-                                if (selected != null) {
-                                    val origBox = selected.payload.boundingBox()
-                                    val nearBottomRight = kotlin.math.hypot(
-                                        downUnrot.x - origBox.right,
-                                        downUnrot.y - origBox.bottom
-                                    ) < 0.045f
 
-                                    var prevPt = downUnrot
-                                    var totalDx = 0f
-                                    var totalDy = 0f
+                                // Only trigger resize if grabbing the visible corner handle of an ALREADY-selected resizable annotation
+                                val alreadySelected = currentSelectedAnnotationId?.let { selId ->
+                                    currentAnnotations.firstOrNull { it.id == selId && !it.deleted }
+                                }
+                                var isResizing = false
+                                val target = if (alreadySelected != null && isResizableAnnotation(alreadySelected.type)) {
+                                    val rotBox = rotateRect(alreadySelected.payload.boundingBox(), rotationDegrees)
+                                    val l = (rotBox.left * safeW - 6f).coerceAtLeast(0f)
+                                    val t = (rotBox.top * safeH - 6f).coerceAtLeast(0f)
+                                    val w = (rotBox.width * safeW + 12f).coerceAtLeast(24f)
+                                    val h = (rotBox.height * safeH + 12f).coerceAtLeast(24f)
+                                    val distToHandle = kotlin.math.hypot(down.position.x - (l + w), down.position.y - (t + h))
+                                    val distToCenter = kotlin.math.hypot(down.position.x - (l + w / 2f), down.position.y - (t + h / 2f))
+                                    if (distToHandle <= handleHitRadiusPx && distToHandle < distToCenter * 0.85f) {
+                                        isResizing = true
+                                        alreadySelected
+                                    } else {
+                                        currentOnSelectAnnotationAt(downUnrot.x, downUnrot.y)
+                                    }
+                                } else {
+                                    currentOnSelectAnnotationAt(downUnrot.x, downUnrot.y)
+                                }
+
+                                down.consume()
+                                if (target != null && target.type != AnnotationType.STICKY_NOTE) {
+                                    val origPayload = target.payload
+                                    val origBox = origPayload.boundingBox()
+                                    val origRotBox = rotateRect(origBox, rotationDegrees)
+                                    val trail = mutableListOf(NormPoint(origBox.centerX, origBox.centerY))
+
+                                    draggingAnnId = target.id
+                                    draggingBaseVersion = target.version
+                                    draggingPayload = origPayload
+                                    draggingTrailNorm = emptyList()
+
+                                    var totalDxUnrot = 0f
+                                    var totalDyUnrot = 0f
+                                    var finalResizeBounds: NormRect? = null
+                                    var cancelled = false
+                                    var hasMoved = false
+
                                     while (true) {
                                         val ev = awaitPointerEvent()
+                                        if (ev.changes.count { it.pressed } > 1) {
+                                            cancelled = true
+                                            break
+                                        }
                                         val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                         if (!ch.pressed) {
                                             ch.consume()
                                             break
                                         }
-                                        val curPt = unrotateNormalizedPoint(
+                                        val curUnrot = unrotateNormalizedPoint(
                                             NormPoint(
-                                                (ch.position.x / size.width).coerceIn(0f, 1f),
-                                                (ch.position.y / size.height).coerceIn(0f, 1f)
+                                                (ch.position.x / safeW).coerceIn(0f, 1f),
+                                                (ch.position.y / safeH).coerceIn(0f, 1f)
                                             ),
                                             rotationDegrees
                                         )
-                                        totalDx += (curPt.x - prevPt.x)
-                                        totalDy += (curPt.y - prevPt.y)
-                                        prevPt = curPt
+                                        if (isResizing) {
+                                            val dxRot = (ch.position.x - down.position.x) / safeW
+                                            val dyRot = (ch.position.y - down.position.y) / safeH
+                                            if (kotlin.math.hypot(dxRot, dyRot) > 0.003f) {
+                                                hasMoved = true
+                                                val newRotBox = origRotBox.copy(
+                                                    right = (origRotBox.right + dxRot).coerceIn(origRotBox.left + 0.03f, 1f),
+                                                    bottom = (origRotBox.bottom + dyRot).coerceIn(origRotBox.top + 0.025f, 1f)
+                                                )
+                                                val unrotBounds = unrotateRect(newRotBox, rotationDegrees)
+                                                finalResizeBounds = unrotBounds
+                                                draggingPayload = origPayload.resized(unrotBounds)
+                                            }
+                                        } else {
+                                            totalDxUnrot = curUnrot.x - downUnrot.x
+                                            totalDyUnrot = curUnrot.y - downUnrot.y
+                                            if (kotlin.math.hypot(totalDxUnrot, totalDyUnrot) > 0.002f) {
+                                                hasMoved = true
+                                                val movedPayload = origPayload.translated(totalDxUnrot, totalDyUnrot)
+                                                draggingPayload = movedPayload
+                                                val movedBox = movedPayload.boundingBox()
+                                                val center = NormPoint(movedBox.centerX, movedBox.centerY)
+                                                val prev = trail.last()
+                                                if (kotlin.math.hypot(center.x - prev.x, center.y - prev.y) >= 0.006f) {
+                                                    if (trail.size >= 80) trail.removeAt(1)
+                                                    trail.add(center)
+                                                    draggingTrailNorm = trail.toList()
+                                                }
+                                            }
+                                        }
                                         ch.consume()
                                     }
-                                    if (kotlin.math.abs(totalDx) > 0.005f || kotlin.math.abs(totalDy) > 0.005f) {
-                                        if (nearBottomRight) {
-                                            val newR = (origBox.right + totalDx).coerceIn(origBox.left + 0.03f, 1f)
-                                            val newB = (origBox.bottom + totalDy).coerceIn(origBox.top + 0.02f, 1f)
-                                            currentOnResizeAnnotation(selected, origBox.copy(right = newR, bottom = newB))
+
+                                    draggingTrailNorm = emptyList()
+                                    if (!cancelled && hasMoved) {
+                                        if (isResizing && finalResizeBounds != null) {
+                                            currentOnResizeAnnotation(target, finalResizeBounds!!)
                                         } else {
-                                            currentOnMoveAnnotation(selected, totalDx, totalDy)
+                                            currentOnMoveAnnotation(target, totalDxUnrot, totalDyUnrot)
                                         }
+                                    } else {
+                                        draggingAnnId = null
+                                        draggingPayload = null
+                                        draggingBaseVersion = null
+                                    }
+                                }
+                            }
+                        }
+                )
+            }
+        }
+
+        // Sticky note tap-to-open & 3-second hold-to-move touch sensors (fixed to original coordinates to avoid drag jitter)
+        if (activeTool == AnnotationTool.READ_PAN ||
+            activeTool == AnnotationTool.SELECT_MOVE ||
+            activeTool == AnnotationTool.STICKY_NOTE
+        ) {
+            val sensorPadPx = with(density) { 8.dp.roundToPx() }
+            annotations.filter { !it.deleted && it.type == AnnotationType.STICKY_NOTE }.forEach { noteAnn ->
+                val origBounds = rotateRect(noteAnn.payload.boundingBox(), rotationDegrees)
+                val sensorLeftPx = (origBounds.left * pageWidthPx).roundToInt() - sensorPadPx
+                val sensorTopPx = (origBounds.top * pageHeightPx).roundToInt() - sensorPadPx
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(sensorLeftPx, sensorTopPx) }
+                        .size(46.dp)
+                        .testTag("sticky_note_pin_${noteAnn.id}")
+                        .pointerInput(noteAnn.id, noteAnn.version, pageWidthPx, pageHeightPx, rotationDegrees) {
+                            val holdSlopPx = (viewConfiguration.touchSlop * 1.6f).coerceAtLeast(24f)
+                            val safeW = pageWidthPx.coerceAtLeast(1).toFloat()
+                            val safeH = pageHeightPx.coerceAtLeast(1).toFloat()
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val currentNote = currentAnnotations.firstOrNull {
+                                    it.id == noteAnn.id && !it.deleted
+                                } ?: return@awaitEachGesture
+                                down.consume()
+
+                                val downTimeMs = SystemClock.uptimeMillis()
+                                var moveUnlocked = false
+                                var cancelled = false
+                                var liftedBeforeUnlock = false
+                                holdingStickyNoteId = currentNote.id
+                                holdingStickyProgress = 0f
+
+                                try {
+                                    while (true) {
+                                        val elapsed = SystemClock.uptimeMillis() - downTimeMs
+                                        val remaining = STICKY_NOTE_HOLD_TO_MOVE_MS - elapsed
+                                        if (remaining <= 0L) {
+                                            moveUnlocked = true
+                                            break
+                                        }
+                                        holdingStickyProgress =
+                                            (elapsed.toFloat() / STICKY_NOTE_HOLD_TO_MOVE_MS.toFloat()).coerceIn(0f, 1f)
+                                        val ev = withTimeoutOrNull(remaining.coerceAtMost(40L)) {
+                                            awaitPointerEvent()
+                                        }
+                                        if (ev != null) {
+                                            if (ev.changes.count { it.pressed } > 1) {
+                                                cancelled = true
+                                                break
+                                            }
+                                            val ch = ev.changes.firstOrNull { it.id == down.id }
+                                            if (ch == null || !ch.pressed) {
+                                                ch?.consume()
+                                                liftedBeforeUnlock = true
+                                                break
+                                            }
+                                            val dist = kotlin.math.hypot(
+                                                ch.position.x - down.position.x,
+                                                ch.position.y - down.position.y
+                                            )
+                                            if (dist > holdSlopPx) {
+                                                cancelled = true
+                                                break
+                                            }
+                                            ch.consume()
+                                        }
+                                    }
+                                } finally {
+                                    if (holdingStickyNoteId == currentNote.id) {
+                                        holdingStickyNoteId = null
+                                        holdingStickyProgress = 0f
+                                    }
+                                }
+
+                                if (liftedBeforeUnlock && !cancelled) {
+                                    currentOnTapExistingAnnotation(currentNote)
+                                    return@awaitEachGesture
+                                }
+
+                                if (moveUnlocked && !cancelled) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val origPayload = currentNote.payload
+                                    val origUnrotBox = origPayload.boundingBox()
+                                    val startPageUnrot = unrotateNormalizedPoint(
+                                        NormPoint(
+                                            ((sensorLeftPx + down.position.x) / safeW).coerceIn(0f, 1f),
+                                            ((sensorTopPx + down.position.y) / safeH).coerceIn(0f, 1f)
+                                        ),
+                                        rotationDegrees
+                                    )
+                                    val trail = mutableListOf(NormPoint(origUnrotBox.centerX, origUnrotBox.centerY))
+                                    draggingAnnId = currentNote.id
+                                    draggingBaseVersion = currentNote.version
+                                    draggingPayload = origPayload
+                                    draggingTrailNorm = emptyList()
+
+                                    var totalDxUnrot = 0f
+                                    var totalDyUnrot = 0f
+                                    var hasMoved = false
+
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        if (ev.changes.count { it.pressed } > 1) {
+                                            cancelled = true
+                                            break
+                                        }
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) {
+                                            ch.consume()
+                                            break
+                                        }
+                                        val curPageUnrot = unrotateNormalizedPoint(
+                                            NormPoint(
+                                                ((sensorLeftPx + ch.position.x) / safeW).coerceIn(0f, 1f),
+                                                ((sensorTopPx + ch.position.y) / safeH).coerceIn(0f, 1f)
+                                            ),
+                                            rotationDegrees
+                                        )
+                                        totalDxUnrot = curPageUnrot.x - startPageUnrot.x
+                                        totalDyUnrot = curPageUnrot.y - startPageUnrot.y
+                                        if (kotlin.math.hypot(totalDxUnrot, totalDyUnrot) > 0.002f) {
+                                            hasMoved = true
+                                            val movedPayload = origPayload.translated(totalDxUnrot, totalDyUnrot)
+                                            draggingPayload = movedPayload
+                                            val movedBox = movedPayload.boundingBox()
+                                            val center = NormPoint(movedBox.centerX, movedBox.centerY)
+                                            val prev = trail.last()
+                                            if (kotlin.math.hypot(center.x - prev.x, center.y - prev.y) >= 0.006f) {
+                                                if (trail.size >= 80) trail.removeAt(1)
+                                                trail.add(center)
+                                                draggingTrailNorm = trail.toList()
+                                            }
+                                        }
+                                        ch.consume()
+                                    }
+
+                                    draggingTrailNorm = emptyList()
+                                    if (!cancelled && hasMoved) {
+                                        currentOnMoveAnnotation(currentNote, totalDxUnrot, totalDyUnrot)
+                                    } else {
+                                        draggingAnnId = null
+                                        draggingPayload = null
+                                        draggingBaseVersion = null
                                     }
                                 }
                             }
@@ -668,9 +1082,23 @@ private fun SelectionHandlePin(
     }
 }
 
+private fun isResizableAnnotation(type: AnnotationType): Boolean =
+    type != AnnotationType.STICKY_NOTE && !type.isTextMarkup
+
 private fun rotateRect(rect: NormRect, rotationDegrees: Int): NormRect {
     val p1 = rotateNormalizedPoint(NormPoint(rect.left, rect.top), rotationDegrees)
     val p2 = rotateNormalizedPoint(NormPoint(rect.right, rect.bottom), rotationDegrees)
+    return NormRect(
+        left = minOf(p1.x, p2.x),
+        top = minOf(p1.y, p2.y),
+        right = maxOf(p1.x, p2.x),
+        bottom = maxOf(p1.y, p2.y)
+    )
+}
+
+private fun unrotateRect(rect: NormRect, rotationDegrees: Int): NormRect {
+    val p1 = unrotateNormalizedPoint(NormPoint(rect.left, rect.top), rotationDegrees)
+    val p2 = unrotateNormalizedPoint(NormPoint(rect.right, rect.bottom), rotationDegrees)
     return NormRect(
         left = minOf(p1.x, p2.x),
         top = minOf(p1.y, p2.y),
@@ -787,11 +1215,18 @@ private fun DrawScope.drawSavedAnnotation(
             cornerRadius = CornerRadius(6f, 6f),
             style = Stroke(width = 2.5f)
         )
-        drawCircle(
-            color = Color(0xFFB45309),
-            radius = 8f,
-            center = Offset(l + w, t + h)
-        )
+        if (isResizableAnnotation(ann.type)) {
+            drawCircle(
+                color = Color.White,
+                radius = 10f,
+                center = Offset(l + w, t + h)
+            )
+            drawCircle(
+                color = Color(0xFFB45309),
+                radius = 7.5f,
+                center = Offset(l + w, t + h)
+            )
+        }
     }
 }
 

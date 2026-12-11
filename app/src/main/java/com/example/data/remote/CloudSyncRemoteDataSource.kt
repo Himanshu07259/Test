@@ -47,7 +47,7 @@ interface CloudSyncRemoteDataSource {
     suspend fun fetchBookmarksForDocument(userId: String, docId: String): Result<List<Bookmark>>
 
     suspend fun upsertFolder(folder: Folder): Result<Unit>
-    suspend fun upsertDocument(doc: PdfDoc): Result<Unit>
+    suspend fun upsertDocument(doc: PdfDoc, clearDriveFileId: Boolean = false): Result<Unit>
     suspend fun upsertAnnotation(annotation: PdfAnnotation): Result<Unit>
     suspend fun upsertBookmark(bookmark: Bookmark): Result<Unit>
     suspend fun upsertPreferences(prefs: ReadingPreferences): Result<Unit>
@@ -102,6 +102,7 @@ data class FsDocument(
     val deleted: Boolean = false,
     val syncPaused: Boolean = false,
     val favorite: Boolean = false,
+    val thumbnailBase64: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -116,6 +117,7 @@ data class FsDocument(
         driveFileId = driveFileId,
         localFilePath = null,
         thumbnailPath = null,
+        thumbnailBase64 = thumbnailBase64,
         downloadState = if (driveFileId.isNullOrBlank()) DownloadState.LOCAL_ONLY else DownloadState.CLOUD_ONLY,
         lastReadPage = lastReadPage.toInt(),
         lastZoomScale = lastZoomScale.toFloat().coerceIn(1.0f, 10.0f),
@@ -514,7 +516,7 @@ class FirestoreRemoteDataSource(
         }
     }
 
-    override suspend fun upsertDocument(doc: PdfDoc): Result<Unit> {
+    override suspend fun upsertDocument(doc: PdfDoc, clearDriveFileId: Boolean): Result<Unit> {
         val path = "users/${doc.userId}/documents/${doc.id}"
         return try {
             val uid = requireUserId(doc.userId)
@@ -542,6 +544,7 @@ class FirestoreRemoteDataSource(
                 put("deleted", doc.deleted)
                 put("syncPaused", doc.syncPaused)
                 put("favorite", doc.favorite)
+                doc.thumbnailBase64?.takeIf { it.isNotBlank() }?.let { put("thumbnailBase64", it.take(40000)) }
                 put("createdAt", FieldValue.serverTimestamp())
                 put("updatedAt", FieldValue.serverTimestamp())
             }
@@ -562,8 +565,14 @@ class FirestoreRemoteDataSource(
             )
             val folderVal = doc.folderId?.takeIf { it.isNotBlank() }
             updateMap["folderId"] = folderVal ?: FieldValue.delete()
-            doc.driveFileId?.takeIf { it.isNotBlank() }?.let {
-                updateMap["driveFileId"] = it.take(256)
+            val driveVal = doc.driveFileId?.takeIf { it.isNotBlank() }?.take(256)
+            if (driveVal != null) {
+                updateMap["driveFileId"] = driveVal
+            } else if (doc.deleted || clearDriveFileId) {
+                updateMap["driveFileId"] = FieldValue.delete()
+            }
+            doc.thumbnailBase64?.takeIf { it.isNotBlank() }?.let {
+                updateMap["thumbnailBase64"] = it.take(40000)
             }
 
             upsertPreservingCreatedAt(ref, createMap, updateMap)

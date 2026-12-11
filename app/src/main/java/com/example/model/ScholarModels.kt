@@ -13,6 +13,18 @@ enum class ScrollMode {
     }
 }
 
+enum class ReaderColorMode(val label: String) {
+    DAY("Day"),
+    NIGHT("Night"),
+    NIGHT_CONTRAST("Night Contrast"),
+    WARM("Warm");
+
+    companion object {
+        fun fromRaw(raw: String?): ReaderColorMode =
+            entries.firstOrNull { it.name == raw } ?: DAY
+    }
+}
+
 enum class DownloadState {
     LOCAL_ONLY,
     UPLOADED,
@@ -126,7 +138,8 @@ data class AnnotationPayload(
     val rects: List<NormRect> = emptyList(),
     val start: NormPoint? = null,
     val end: NormPoint? = null,
-    val bounds: NormRect? = null
+    val bounds: NormRect? = null,
+    val images: List<String> = emptyList()
 ) {
     fun boundingBox(): NormRect {
         bounds?.let { return it }
@@ -158,21 +171,42 @@ data class AnnotationPayload(
     }
 
     fun translated(dx: Float, dy: Float): AnnotationPayload {
+        val box = boundingBox()
+        val minDx = -box.left
+        val maxDx = 1f - box.right
+        val minDy = -box.top
+        val maxDy = 1f - box.bottom
+        val clampedDx = if (minDx <= maxDx) dx.coerceIn(minDx, maxDx) else 0f
+        val clampedDy = if (minDy <= maxDy) dy.coerceIn(minDy, maxDy) else 0f
         return copy(
             points = points.map {
                 it.copy(
-                    x = (it.x + dx).coerceIn(0f, 1f),
-                    y = (it.y + dy).coerceIn(0f, 1f)
+                    x = (it.x + clampedDx).coerceIn(0f, 1f),
+                    y = (it.y + clampedDy).coerceIn(0f, 1f)
                 )
             },
-            rects = rects.map { it.shifted(dx, dy) },
+            rects = rects.map {
+                NormRect(
+                    left = (it.left + clampedDx).coerceIn(0f, 1f),
+                    top = (it.top + clampedDy).coerceIn(0f, 1f),
+                    right = (it.right + clampedDx).coerceIn(0f, 1f),
+                    bottom = (it.bottom + clampedDy).coerceIn(0f, 1f)
+                )
+            },
             start = start?.let {
-                it.copy(x = (it.x + dx).coerceIn(0f, 1f), y = (it.y + dy).coerceIn(0f, 1f))
+                it.copy(x = (it.x + clampedDx).coerceIn(0f, 1f), y = (it.y + clampedDy).coerceIn(0f, 1f))
             },
             end = end?.let {
-                it.copy(x = (it.x + dx).coerceIn(0f, 1f), y = (it.y + dy).coerceIn(0f, 1f))
+                it.copy(x = (it.x + clampedDx).coerceIn(0f, 1f), y = (it.y + clampedDy).coerceIn(0f, 1f))
             },
-            bounds = bounds?.shifted(dx, dy)
+            bounds = bounds?.let {
+                NormRect(
+                    left = (it.left + clampedDx).coerceIn(0f, 1f),
+                    top = (it.top + clampedDy).coerceIn(0f, 1f),
+                    right = (it.right + clampedDx).coerceIn(0f, 1f),
+                    bottom = (it.bottom + clampedDy).coerceIn(0f, 1f)
+                )
+            }
         )
     }
 
@@ -250,6 +284,13 @@ object AnnotationPayloadCodec {
                 put(b.bottom.toDouble())
             })
         }
+        if (payload.images.isNotEmpty()) {
+            val arr = JSONArray()
+            for (encoded in payload.images) {
+                if (encoded.isNotBlank()) arr.put(encoded)
+            }
+            if (arr.length() > 0) obj.put("img", arr)
+        }
         return obj.toString()
     }
 
@@ -298,7 +339,14 @@ object AnnotationPayloadCodec {
                     it.optDouble(3, 0.0).toFloat()
                 )
             }
-            AnnotationPayload(points, rects, start, end, bounds)
+            val images = mutableListOf<String>()
+            obj.optJSONArray("img")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val value = arr.optString(i, "")
+                    if (value.isNotBlank()) images.add(value)
+                }
+            }
+            AnnotationPayload(points, rects, start, end, bounds, images)
         } catch (_: Exception) {
             AnnotationPayload()
         }
@@ -327,6 +375,7 @@ data class PdfDoc(
     val driveFileId: String? = null,
     val localFilePath: String? = null,
     val thumbnailPath: String? = null,
+    val thumbnailBase64: String? = null,
     val downloadState: DownloadState = DownloadState.LOCAL_ONLY,
     val lastReadPage: Int = 0,
     val lastZoomScale: Float = 1.0f,
@@ -337,7 +386,10 @@ data class PdfDoc(
     val updatedByDeviceId: String = "",
     val deleted: Boolean = false,
     val syncPaused: Boolean = false,
-    val favorite: Boolean = false
+    val favorite: Boolean = false,
+    val hasOpened: Boolean = true,
+    val sourceUri: String? = null,
+    val sourceLocation: String? = null
 )
 
 data class PdfAnnotation(
@@ -375,7 +427,7 @@ data class ReadingPreferences(
     val defaultScrollMode: ScrollMode = ScrollMode.VERTICAL_CONTINUOUS,
     val pageSpacingDp: Int = 12,
     val wifiOnlySync: Boolean = false,
-    val autoDownloadCloudPdfs: Boolean = true,
+    val autoDownloadCloudPdfs: Boolean = false,
     val darkStudyTheme: Boolean = false,
     val openMultipleWindows: Boolean = false,
     val extendedScreenOn: Boolean = false,

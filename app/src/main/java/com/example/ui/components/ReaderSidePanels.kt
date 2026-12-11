@@ -367,8 +367,16 @@ private fun AnnotationsIndexTab(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        val preview = ann.textContent?.takeIf { it.isNotBlank() }
+                        val imgCount = ann.payload.images.size
+                        val basePreview = ann.textContent?.takeIf { it.isNotBlank() }
                             ?: ann.anchorText?.takeIf { it.isNotBlank() }
+                        val preview = when {
+                            !basePreview.isNullOrBlank() && imgCount > 0 ->
+                                "$basePreview • $imgCount image${if (imgCount == 1) "" else "s"}"
+                            !basePreview.isNullOrBlank() -> basePreview
+                            imgCount > 0 -> if (imgCount == 1) "Image note (1 photo)" else "Image note ($imgCount photos)"
+                            else -> null
+                        }
                         if (!preview.isNullOrBlank()) {
                             Spacer(Modifier.height(4.dp))
                             Text(

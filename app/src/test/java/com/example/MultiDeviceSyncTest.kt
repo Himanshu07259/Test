@@ -29,10 +29,18 @@ import com.example.model.NormPoint
 import com.example.model.NormRect
 import com.example.model.PdfAnnotation
 import com.example.model.PdfDoc
+import com.example.model.ReaderColorMode
 import com.example.model.ReadingPreferences
 import com.example.model.ScrollMode
+import com.example.model.AnnotationPayloadCodec
+import com.example.ui.components.LocalWhiteboardStore
+import com.example.ui.components.WhiteboardBgPreset
+import com.example.ui.components.WhiteboardSnapshot
+import com.example.ui.components.WhiteboardStroke
+import com.example.ui.components.clampWhiteboardPositionPx
 import com.example.model.SyncPhase
 import com.example.pdf.PdfDocumentManager
+import com.example.pdf.SourceDeleteResult
 import com.example.pdf.rotateNormalizedPoint
 import com.example.pdf.unrotateNormalizedPoint
 import com.example.viewmodel.FitPreset
@@ -121,7 +129,8 @@ class MultiDeviceSyncTest {
         db: ScholarDatabase,
         dir: File,
         remote: CloudSyncRemoteDataSource = cloudRemote,
-        drive: CloudFileStorageProvider = cloudDrive
+        drive: CloudFileStorageProvider = cloudDrive,
+        sourceDeleteHandler: (String?) -> SourceDeleteResult = { SourceDeleteResult.NO_SOURCE_URI }
     ): SyncCoordinator {
         return SyncCoordinator(
             appContext = context,
@@ -131,7 +140,8 @@ class MultiDeviceSyncTest {
             deviceIdentity = DeviceIdentityStore(context),
             connectivityObserver = ConnectivityObserver(context),
             pdfStorageDir = dir,
-            thumbnailGenerator = { _, _ -> null }
+            thumbnailGenerator = { _, _ -> null },
+            sourceDeleteHandler = sourceDeleteHandler
         ).also { createdCoordinators += it }
     }
 
@@ -307,9 +317,11 @@ class MultiDeviceSyncTest {
     }
 
     @Test
-    fun `scenario 5 and 6 - Reading progress page 75 and scroll mode switch sync between devices`() = runBlocking {
+    fun `scenario 5 and 6 - Reading progress page 75 and opt-in scroll mode switch sync between devices`() = runBlocking {
         val syncA = createCoordinator(dbA, tempDirA)
         val syncB = createCoordinator(dbB, tempDirB)
+        syncA.setSyncViewingSettings(userId, true)
+        syncB.setSyncViewingSettings(userId, true)
         val pdfA = writeSamplePdfFile(tempDirA, "book.pdf", "Big Textbook")
         val doc = (syncA.registerImportedPdf(
             userId, "Textbook", "sha256_book_0011223344556677", pdfA.length(), 200, pdfA, null, null
@@ -494,6 +506,8 @@ class MultiDeviceSyncTest {
     fun `scenario 12 - Manual Drive upload preserves concurrent reading progress version bumps`() = runBlocking {
         val syncA = createCoordinator(dbA, tempDirA)
         val syncB = createCoordinator(dbB, tempDirB)
+        syncA.setSyncViewingSettings(userId, true)
+        syncB.setSyncViewingSettings(userId, true)
         val pdfA = writeSamplePdfFile(tempDirA, "concurrent.pdf", "Concurrent Edit PDF")
         val doc = (syncA.registerImportedPdf(
             userId, "Concurrent", "sha256_concurrent_11223344", pdfA.length(), 90, pdfA, null, null
@@ -822,40 +836,68 @@ class MultiDeviceSyncTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `scenario 22 - ReaderViewModel zoom lock freezes scale while keeping pages and annotations working`() = runBlocking {
+    fun `scenario 22 - ReaderViewModel moving lock allows zoom, per-PDF color mode stays local, and bar toggles are independent`() = runBlocking {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         try {
             val syncA = createCoordinator(dbA, tempDirA)
-            val pdfA = writeSamplePdfFile(tempDirA, "zoom_lock.pdf", "Zoom Lock")
+            val pdfA = writeSamplePdfFile(tempDirA, "move_lock.pdf", "Move Lock")
+            val pdfB = writeSamplePdfFile(tempDirA, "second_doc.pdf", "Second Doc")
             val doc = (syncA.registerImportedPdf(
-                userId, "Zoom Lock", "sha256_zoom_lock_123", pdfA.length(), 10, pdfA, null, null
+                userId, "Move Lock", "sha256_move_lock_123", pdfA.length(), 10, pdfA, null, null
+            ) as ImportPdfOutcome.Imported).document
+            val doc2 = (syncA.registerImportedPdf(
+                userId, "Second Doc", "sha256_second_doc_456", pdfB.length(), 10, pdfB, null, null
             ) as ImportPdfOutcome.Imported).document
 
             val vmStore = androidx.lifecycle.ViewModelStore()
-            val vm = ReaderViewModel(userId, doc.id, syncA, PdfDocumentManager(context))
-            vmStore.put("reader_zoom", vm)
+            val pdfManager = PdfDocumentManager(context)
+            val vm = ReaderViewModel(userId, doc.id, syncA, pdfManager)
+            vmStore.put("reader_move_lock", vm)
             try {
                 vm.uiState.first { it.document != null && !it.isLoadingPdf }
                 vm.updateZoomScale(2.0f)
                 assertEquals(2.0f, vm.uiState.first { it.zoomScale > 1.9f }.zoomScale, 0.01f)
 
-                vm.toggleZoomLock()
-                val locked = vm.uiState.first { it.isZoomLocked }
-                assertTrue(locked.isZoomLocked)
+                vm.toggleMoveLock()
+                val locked = vm.uiState.first { it.isMoveLocked }
+                assertTrue(locked.isMoveLocked)
 
-                // Attempted zoom or fit-preset changes must be ignored while locked
+                // Zooming in and out MUST remain allowed while moving lock is active
                 vm.updateZoomScale(3.5f)
+                assertEquals(3.5f, vm.uiState.first { it.zoomScale > 3.4f }.zoomScale, 0.01f)
                 vm.setFitPreset(FitPreset.FIT_WIDTH)
-                assertEquals(2.0f, vm.uiState.first().zoomScale, 0.01f)
+                assertEquals(1.0f, vm.uiState.first { it.zoomScale < 1.1f }.zoomScale, 0.01f)
 
-                // Adding annotations and unlocking zoom continue working normally
+                // Annotations and unlocking continue working normally
                 vm.addFreehandStroke(0, listOf(NormPoint(0.1f, 0.1f), NormPoint(0.3f, 0.3f)), isHighlighter = false)
                 assertEquals(1, vm.uiState.first { it.annotations.isNotEmpty() }.annotations.size)
 
-                vm.toggleZoomLock()
-                assertFalse(vm.uiState.first { !it.isZoomLocked }.isZoomLocked)
-                vm.updateZoomScale(3.0f)
-                assertEquals(3.0f, vm.uiState.first { it.zoomScale > 2.9f }.zoomScale, 0.01f)
+                vm.toggleMoveLock()
+                assertFalse(vm.uiState.first { !it.isMoveLocked }.isMoveLocked)
+
+                // Color modes are stored per-PDF locally and do not leak to other PDFs
+                vm.setColorMode(ReaderColorMode.NIGHT_CONTRAST)
+                assertEquals(ReaderColorMode.NIGHT_CONTRAST, vm.uiState.first { it.colorMode == ReaderColorMode.NIGHT_CONTRAST }.colorMode)
+                assertEquals(ReaderColorMode.DAY, pdfManager.getReaderColorMode(doc2.id))
+                pdfManager.setReaderColorMode(doc2.id, ReaderColorMode.WARM)
+                assertEquals(ReaderColorMode.NIGHT_CONTRAST, pdfManager.getReaderColorMode(doc.id))
+                assertEquals(ReaderColorMode.WARM, pdfManager.getReaderColorMode(doc2.id))
+
+                // Page Number Bar and Tools Bar toggle independently; hiding tools bar resets active tool to READ_PAN
+                vm.setActiveTool(AnnotationTool.FREEHAND_PEN)
+                assertEquals(AnnotationTool.FREEHAND_PEN, vm.uiState.first().activeTool)
+                vm.toggleToolsBar()
+                val toolsHidden = vm.uiState.first { !it.isToolsBarEnabled }
+                assertTrue(toolsHidden.isPageBarEnabled)
+                assertEquals(AnnotationTool.READ_PAN, toolsHidden.activeTool)
+
+                vm.togglePageBar()
+                val bothHidden = vm.uiState.first { !it.isPageBarEnabled }
+                assertFalse(bothHidden.isToolsBarEnabled)
+                vm.toggleToolsBar()
+                vm.togglePageBar()
+                val restored = vm.uiState.first { it.isToolsBarEnabled && it.isPageBarEnabled }
+                assertTrue(restored.isToolsBarEnabled && restored.isPageBarEnabled)
             } finally {
                 vmStore.clear()
             }
@@ -987,30 +1029,794 @@ class MultiDeviceSyncTest {
     }
 
     @Test
-    fun `scenario 26 - ReadingPreferences openMultipleWindows and extendedScreenOn persist and sync across devices`() = runBlocking {
+    fun `scenario 26 - ReadingPreferences stay local by default and sync only when syncViewingSettings is enabled`() = runBlocking {
         val syncA = createCoordinator(dbA, tempDirA)
         val syncB = createCoordinator(dbB, tempDirB)
 
-        val updated = ReadingPreferences(
+        // Default: syncViewingSettings = false -> preferences do not sync to Device B
+        assertFalse(syncA.isSyncViewingSettingsEnabled(userId))
+        assertFalse(syncB.isSyncViewingSettingsEnabled(userId))
+
+        val localPrefsA = ReadingPreferences(
             userId = userId,
             defaultScrollMode = ScrollMode.VERTICAL_CONTINUOUS,
             pageSpacingDp = 12,
             wifiOnlySync = false,
             autoDownloadCloudPdfs = true,
-            darkStudyTheme = false,
+            darkStudyTheme = true,
             openMultipleWindows = true,
             extendedScreenOn = true,
             version = 2,
             updatedAtClientMs = System.currentTimeMillis(),
             updatedByDeviceId = "tablet_a"
         )
-        syncA.updatePreferences(updated)
+        syncA.updatePreferences(localPrefsA)
         syncA.syncNow(userId)
         syncB.syncNow(userId)
 
-        val remoteB = syncB.observePreferences(userId).first()
-        assertTrue(remoteB.openMultipleWindows)
-        assertTrue(remoteB.extendedScreenOn)
+        val isolatedB = syncB.observePreferences(userId).first()
+        assertFalse(isolatedB.darkStudyTheme)
+        assertFalse(isolatedB.openMultipleWindows)
+        assertFalse(isolatedB.extendedScreenOn)
+
+        // Enable viewing settings sync on both devices -> preferences now sync
+        syncA.setSyncViewingSettings(userId, true)
+        syncB.setSyncViewingSettings(userId, true)
+        syncA.updatePreferences(localPrefsA.copy(version = 3, updatedAtClientMs = System.currentTimeMillis() + 10L))
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        val syncedB = syncB.observePreferences(userId).first()
+        assertTrue(syncedB.darkStudyTheme)
+        assertTrue(syncedB.openMultipleWindows)
+        assertTrue(syncedB.extendedScreenOn)
+    }
+
+    @Test
+    fun `scenario 27 - Remote Drive PDFs do not auto-download on app start and only download when clicked`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+
+        val pdfA = writeSamplePdfFile(tempDirA, "ondemand.pdf", "On Demand PDF")
+        val doc = (syncA.registerImportedPdf(
+            userId, "On Demand PDF", "sha256_ondemand_1234", pdfA.length(), 15, pdfA, null, null
+        ) as ImportPdfOutcome.Imported).document
+        assertTrue(syncA.uploadDocumentToDrive(doc.id).isSuccess)
+        syncA.syncNow(userId)
+
+        syncB.startSession(userId)
+        try {
+            val docOnB = syncB.observeDocuments(userId).first { it.any { d -> d.id == doc.id } }.first { it.id == doc.id }
+            assertEquals(DownloadState.CLOUD_ONLY, docOnB.downloadState)
+            assertEquals(null, docOnB.localFilePath)
+
+            // User clicks the file -> now downloads from Google Drive
+            val downloaded = syncB.ensurePdfDownloaded(docOnB).getOrThrow()
+            assertTrue(downloaded.exists())
+            assertEquals(pdfA.readText(), downloaded.readText())
+            assertEquals(DownloadState.UPLOADED, syncB.observeDocument(doc.id).first()!!.downloadState)
+        } finally {
+            syncB.stopSession()
+        }
+    }
+
+    @Test
+    fun `scenario 28 - Delete locally keeps Drive & other devices intact while Delete everywhere removes both`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+
+        val pdf1 = writeSamplePdfFile(tempDirA, "shared_book.pdf", "Shared Book")
+        val sharedDoc = (syncA.registerImportedPdf(
+            userId, "Shared Book", "sha256_shared_del_1", pdf1.length(), 20, pdf1, null, null
+        ) as ImportPdfOutcome.Imported).document
+        assertTrue(syncA.uploadDocumentToDrive(sharedDoc.id).isSuccess)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        val sharedOnB = syncB.observeDocument(sharedDoc.id).first()!!
+        syncB.ensurePdfDownloaded(sharedOnB).getOrThrow()
+
+        // Option 1: Delete locally on Device A -> removes local copy on Device A, keeps Drive & Device B intact
+        syncA.deleteDocumentLocally(syncA.observeDocument(sharedDoc.id).first()!!)
+        assertFalse(pdf1.exists())
+        val sharedOnAAfterLocal = syncA.observeDocument(sharedDoc.id).first()!!
+        assertEquals(DownloadState.CLOUD_ONLY, sharedOnAAfterLocal.downloadState)
+        assertEquals(null, sharedOnAAfterLocal.localFilePath)
+
+        // Device B still has the document and file; Device A can even re-download it from Drive when clicked
+        assertEquals(1, syncB.observeDocuments(userId).first().size)
+        assertTrue(syncA.ensurePdfDownloaded(sharedOnAAfterLocal).isSuccess)
+
+        // Local-only un-uploaded PDF deleted locally disappears from this device only
+        val pdf2 = writeSamplePdfFile(tempDirA, "local_scratch.pdf", "Local Scratch")
+        val localDoc = (syncA.registerImportedPdf(
+            userId, "Local Scratch", "sha256_local_del_2", pdf2.length(), 5, pdf2, null, null
+        ) as ImportPdfOutcome.Imported).document
+        syncA.deleteDocumentLocally(localDoc)
+        assertFalse(pdf2.exists())
+        assertTrue(syncA.observeDocuments(userId).first().none { it.id == localDoc.id })
+
+        // Option 2: Delete everywhere on Device A -> deletes Drive file and removes sharedDoc from Device B
+        syncA.deleteDocument(syncA.observeDocument(sharedDoc.id).first()!!)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        assertTrue(syncA.observeDocuments(userId).first().none { it.id == sharedDoc.id })
+        assertTrue(syncB.observeDocuments(userId).first().none { it.id == sharedDoc.id })
+        assertTrue(cloudDrive.downloadPdf(sharedOnB.driveFileId!!, File(tempDirB, "verify_deleted.pdf")).isFailure)
+    }
+
+    @Test
+    fun `scenario 29 - Non-downloaded PDFs sync and retain cover thumbnailBase64 across devices`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+
+        val pdfA = writeSamplePdfFile(tempDirA, "cover_thumb.pdf", "Cover Thumb PDF")
+        val sampleThumbB64 = "dGh1bWJuYWlsX2pwZWdfYnl0ZXM="
+        val doc = (syncA.registerImportedPdf(
+            userId = userId,
+            title = "Cover Thumb PDF",
+            contentHash = "sha256_cover_thumb_29",
+            fileSizeBytes = pdfA.length(),
+            pageCount = 12,
+            localFile = pdfA,
+            thumbnailPath = null,
+            folderId = null,
+            thumbnailBase64 = sampleThumbB64
+        ) as ImportPdfOutcome.Imported).document
+
+        assertTrue(syncA.uploadDocumentToDrive(doc.id).isSuccess)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        val docOnB = syncB.observeDocument(doc.id).first()!!
+        assertEquals(DownloadState.CLOUD_ONLY, docOnB.downloadState)
+        assertEquals(null, docOnB.localFilePath)
+        assertEquals(sampleThumbB64, docOnB.thumbnailBase64)
+
+        // Deleting locally on Device A retains Drive entry and thumbnailBase64
+        syncA.deleteDocumentLocally(syncA.observeDocument(doc.id).first()!!)
+        val docOnAAfterLocalDelete = syncA.observeDocument(doc.id).first()!!
+        assertEquals(DownloadState.CLOUD_ONLY, docOnAAfterLocalDelete.downloadState)
+        assertEquals(sampleThumbB64, docOnAAfterLocalDelete.thumbnailBase64)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `scenario 30 - Remote unuploaded files on Other Devices cannot be deleted from non-owning device`() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            val syncA = createCoordinator(dbA, tempDirA)
+            val syncB = createCoordinator(dbB, tempDirB)
+            val vmStoreA = androidx.lifecycle.ViewModelStore()
+            val vmStoreB = androidx.lifecycle.ViewModelStore()
+            val vmA = com.example.viewmodel.LibraryViewModel(userId, syncA, PdfDocumentManager(context))
+            val vmB = com.example.viewmodel.LibraryViewModel(userId, syncB, PdfDocumentManager(context))
+            vmStoreA.put("lib_a_30", vmA)
+            vmStoreB.put("lib_b_30", vmB)
+            try {
+                val pdfA = writeSamplePdfFile(tempDirA, "device_a_only.pdf", "Device A Only")
+                val doc = (syncA.registerImportedPdf(
+                    userId, "Device A Only", "sha256_device_a_only_30", pdfA.length(), 8, pdfA, null, null
+                ) as ImportPdfOutcome.Imported).document
+                syncA.syncNow(userId)
+                syncB.syncNow(userId)
+
+                val docOnB = syncB.observeDocument(doc.id).first()!!
+                assertTrue(docOnB.localFilePath.isNullOrBlank() && docOnB.driveFileId.isNullOrBlank())
+
+                // Attempting to delete from Device B should be ignored
+                vmB.deleteDocument(docOnB)
+                vmB.deleteDocumentLocally(docOnB)
+                syncB.syncNow(userId)
+                syncA.syncNow(userId)
+
+                assertTrue(syncB.observeDocuments(userId).first().any { it.id == doc.id })
+                assertTrue(syncA.observeDocuments(userId).first().any { it.id == doc.id })
+                assertTrue(pdfA.exists())
+
+                // Owning Device A can still delete its own local file
+                vmA.deleteDocument(syncA.observeDocument(doc.id).first()!!)
+                syncA.observeDocuments(userId).first { docs -> docs.none { it.id == doc.id } }
+                syncA.syncNow(userId)
+                syncB.syncNow(userId)
+                assertTrue(syncA.observeDocuments(userId).first().none { it.id == doc.id })
+                assertTrue(syncB.observeDocuments(userId).first().none { it.id == doc.id })
+            } finally {
+                vmStoreA.clear()
+                vmStoreB.clear()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `scenario 31 - Unopened local PDF stays out of All tab and cloud until opened, appears in Local Files`() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            val syncA = createCoordinator(dbA, tempDirA)
+            val syncB = createCoordinator(dbB, tempDirB)
+            val vmStoreA = androidx.lifecycle.ViewModelStore()
+            val vmA = com.example.viewmodel.LibraryViewModel(userId, syncA, PdfDocumentManager(context))
+            vmStoreA.put("lib_a_31", vmA)
+            try {
+                val pdfA = writeSamplePdfFile(tempDirA, "unopened_local.pdf", "Unopened Local")
+                val doc = (syncA.registerImportedPdf(
+                    userId = userId,
+                    title = "Unopened Local",
+                    contentHash = "sha256_unopened_local_31",
+                    fileSizeBytes = pdfA.length(),
+                    pageCount = 6,
+                    localFile = pdfA,
+                    thumbnailPath = null,
+                    folderId = null,
+                    markOpened = false
+                ) as ImportPdfOutcome.Imported).document
+
+                syncA.syncNow(userId)
+                syncB.syncNow(userId)
+
+                // Hidden from ALL tab and not uploaded to Firestore/Device B while unopened
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.ALL)
+                assertTrue(vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.ALL }.documents.none { it.id == doc.id })
+                assertTrue(syncB.observeDocuments(userId).first().none { it.id == doc.id })
+
+                // Imported Room records are excluded from LOCAL_FILES (reserved for unopened scanned device PDFs)
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.LOCAL_FILES)
+                assertTrue(vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.LOCAL_FILES }.documents.none { it.id == doc.id })
+
+                // Opening the document promotes hasOpened = true, brings it to ALL, and syncs metadata
+                syncA.markDocumentOpened(doc.id)
+                syncA.syncNow(userId)
+                syncB.syncNow(userId)
+
+                vmA.setFilterOption(com.example.viewmodel.LibraryFilterOption.ALL)
+                assertTrue(vmA.uiState.first { it.filterOption == com.example.viewmodel.LibraryFilterOption.ALL && it.documents.any { d -> d.id == doc.id } }.documents.any { it.id == doc.id })
+                assertTrue(syncB.observeDocuments(userId).first().any { it.id == doc.id })
+            } finally {
+                vmStoreA.clear()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `scenario 32 - Viewing settings are isolated per PDF and device by default while highlights and page progress sync`() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            val syncA = createCoordinator(dbA, tempDirA)
+            val syncB = createCoordinator(dbB, tempDirB)
+            val pdfManager = PdfDocumentManager(context)
+
+            val pdf1 = writeSamplePdfFile(tempDirA, "doc1.pdf", "Doc One")
+            val pdf2 = writeSamplePdfFile(tempDirA, "doc2.pdf", "Doc Two")
+            val doc1 = (syncA.registerImportedPdf(
+                userId, "Doc One", "sha256_iso_doc1_32", pdf1.length(), 15, pdf1, null, null
+            ) as ImportPdfOutcome.Imported).document
+            val doc2 = (syncA.registerImportedPdf(
+                userId, "Doc Two", "sha256_iso_doc2_32", pdf2.length(), 15, pdf2, null, null
+            ) as ImportPdfOutcome.Imported).document
+
+            syncA.uploadDocumentToDrive(doc1.id)
+            syncA.syncNow(userId)
+            syncB.syncNow(userId)
+
+            val vmStore = androidx.lifecycle.ViewModelStore()
+            val vm1 = ReaderViewModel(userId, doc1.id, syncA, pdfManager)
+            val vm2 = ReaderViewModel(userId, doc2.id, syncA, pdfManager)
+            vmStore.put("vm1_32", vm1)
+            vmStore.put("vm2_32", vm2)
+            try {
+                vm1.uiState.first { it.document != null }
+                vm2.uiState.first { it.document != null }
+
+                // Changing page bar, tools bar, scroll mode, zoom, rotation, and color mode on doc1 stays isolated from doc2
+                vm1.togglePageBar()
+                vm1.toggleToolsBar()
+                vm1.setColorMode(ReaderColorMode.WARM)
+                vm1.toggleScrollMode()
+                vm1.updateZoomScale(2.5f)
+                vm1.rotatePages()
+                syncA.updatePageProgressOnly(doc1.id, 6)
+
+                val state1 = vm1.uiState.first { !it.isPageBarEnabled && !it.isToolsBarEnabled && it.rotationDegrees == 90 }
+                assertEquals(ReaderColorMode.WARM, state1.colorMode)
+                assertEquals(ScrollMode.HORIZONTAL_PAGER, state1.scrollMode)
+                assertEquals(2.5f, state1.zoomScale, 0.01f)
+                assertEquals(90, state1.rotationDegrees)
+
+                // doc2 retains its independent defaults
+                val state2 = vm2.uiState.first()
+                assertTrue(state2.isPageBarEnabled)
+                assertTrue(state2.isToolsBarEnabled)
+                assertEquals(ReaderColorMode.DAY, state2.colorMode)
+                assertEquals(ScrollMode.VERTICAL_CONTINUOUS, state2.scrollMode)
+                assertEquals(1.0f, state2.zoomScale, 0.01f)
+                assertEquals(0, state2.rotationDegrees)
+
+                // Highlights still sync to Device B and page progress updates, while viewing settings do not leak to Device B
+                vm1.addFreehandStroke(2, listOf(NormPoint(0.1f, 0.2f), NormPoint(0.5f, 0.2f)), isHighlighter = true)
+                syncA.observeAnnotations(userId, doc1.id).first { it.size == 1 }
+                syncA.syncNow(userId)
+                syncB.syncNow(userId)
+                syncB.pullDocumentDetails(userId, doc1.id)
+
+                val remoteDoc1OnB = syncB.observeDocument(doc1.id).first()!!
+                assertEquals(6, remoteDoc1OnB.lastReadPage)
+                assertEquals(ScrollMode.VERTICAL_CONTINUOUS, remoteDoc1OnB.scrollMode)
+                assertEquals(1.0f, remoteDoc1OnB.lastZoomScale, 0.01f)
+                assertEquals(0, remoteDoc1OnB.rotationDegrees)
+                assertEquals(1, syncB.observeAnnotations(userId, doc1.id).first().size)
+            } finally {
+                vmStore.clear()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `scenario 33 - Sticky note images sync, translated preserves shape size, filter tab order swapped, remove vs delete honors source file, and sync phase settles`() = runBlocking {
+        val deletedSourceUris = mutableListOf<String?>()
+        val syncA = createCoordinator(
+            dbA,
+            tempDirA,
+            sourceDeleteHandler = { uri ->
+                deletedSourceUris += uri
+                SourceDeleteResult.DELETED
+            }
+        )
+        val syncB = createCoordinator(dbB, tempDirB)
+
+        // 1. Sticky note image payload codec round-trip
+        val originalPayload = AnnotationPayload(
+            bounds = NormRect(0.25f, 0.4f, 0.30f, 0.45f),
+            images = listOf("aGVsbG8=", "d29ybGQ=")
+        )
+        val decodedPayload = AnnotationPayloadCodec.decode(AnnotationPayloadCodec.encode(originalPayload))
+        assertEquals(listOf("aGVsbG8=", "d29ybGQ="), decodedPayload.images)
+        assertEquals(0.25f, decodedPayload.bounds!!.left, 0.001f)
+
+        // 2. Uniform translation clamping preserves bounding box width & height at page edges
+        val arrow = AnnotationPayload(
+            start = NormPoint(0.70f, 0.80f),
+            end = NormPoint(0.90f, 0.90f)
+        )
+        val shifted = arrow.translated(dx = 0.50f, dy = 0.50f)
+        assertEquals(0.20f, shifted.end!!.x - shifted.start!!.x, 0.001f)
+        assertEquals(0.10f, shifted.end.y - shifted.start.y, 0.001f)
+
+        // 3. LOCAL_UNUPLOADED ("Local Only") and LOCAL_FILES ("Local Files") positions are swapped
+        val tabs = com.example.viewmodel.LibraryFilterOption.entries
+        assertEquals(1, tabs.indexOf(com.example.viewmodel.LibraryFilterOption.LOCAL_UNUPLOADED))
+        assertEquals(3, tabs.indexOf(com.example.viewmodel.LibraryFilterOption.LOCAL_FILES))
+
+        // 4. Sync sticky note with images across devices
+        val pdf1 = writeSamplePdfFile(tempDirA, "notes_img.pdf", "Notes Img")
+        val doc1 = (syncA.registerImportedPdf(
+            userId = userId,
+            title = "Notes Img",
+            contentHash = "sha256_notes_img_33",
+            fileSizeBytes = pdf1.length(),
+            pageCount = 4,
+            localFile = pdf1,
+            thumbnailPath = null,
+            folderId = null,
+            sourceUri = "content://com.example.docs/1",
+            sourceLocation = "Downloads/notes_img.pdf"
+        ) as ImportPdfOutcome.Imported).document
+
+        syncA.saveAnnotation(
+            PdfAnnotation(
+                id = "note_img_33",
+                documentId = doc1.id,
+                userId = userId,
+                pageIndex = 0,
+                type = AnnotationType.STICKY_NOTE,
+                colorArgb = 0xFFFFD54FL,
+                strokeWidthNorm = 0.004f,
+                opacity = 1.0f,
+                payload = originalPayload,
+                textContent = "Diagram reference"
+            )
+        )
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        syncB.pullDocumentDetails(userId, doc1.id)
+        val syncedNotes = syncB.observeAnnotations(userId, doc1.id).first()
+        assertEquals(1, syncedNotes.size)
+        assertEquals(listOf("aGVsbG8=", "d29ybGQ="), syncedNotes.first().payload.images)
+        assertEquals("Diagram reference", syncedNotes.first().textContent)
+
+        // 5. Remove from app preserves original source file; delete from device calls sourceDeleteHandler
+        syncA.removeDocumentFromAppLocally(syncA.observeDocument(doc1.id).first()!!)
+        assertTrue(deletedSourceUris.isEmpty())
+
+        val pdf2 = writeSamplePdfFile(tempDirA, "delete_me.pdf", "Delete Me")
+        val doc2 = (syncA.registerImportedPdf(
+            userId = userId,
+            title = "Delete Me",
+            contentHash = "sha256_delete_me_33",
+            fileSizeBytes = pdf2.length(),
+            pageCount = 2,
+            localFile = pdf2,
+            thumbnailPath = null,
+            folderId = null,
+            sourceUri = "content://com.example.docs/2",
+            sourceLocation = "Downloads/delete_me.pdf"
+        ) as ImportPdfOutcome.Imported).document
+        val deleteResult = syncA.deleteDocumentFromDevice(doc2)
+        assertEquals(SourceDeleteResult.DELETED, deleteResult)
+        assertEquals(listOf("content://com.example.docs/2"), deletedSourceUris)
+        assertFalse(pdf2.exists())
+
+        // 6. DriveAuthRequiredException during upload must never leave sync phase stuck on SYNCING
+        val pdf3 = writeSamplePdfFile(tempDirA, "auth_fail.pdf", "Auth Fail")
+        val failingDrive = object : CloudFileStorageProvider by cloudDrive {
+            override suspend fun uploadPdf(
+                localFile: File,
+                remoteName: String,
+                contentHash: String,
+                existingRemoteFileId: String?
+            ): Result<String> = Result.failure(DriveAuthRequiredException("Token expired"))
+        }
+        val syncAuthFail = createCoordinator(dbA, tempDirA, drive = failingDrive)
+        val doc3 = (syncAuthFail.registerImportedPdf(
+            userId = userId,
+            title = "Auth Fail",
+            contentHash = "sha256_auth_fail_33",
+            fileSizeBytes = pdf3.length(),
+            pageCount = 2,
+            localFile = pdf3,
+            thumbnailPath = null,
+            folderId = null
+        ) as ImportPdfOutcome.Imported).document
+        cloudDrive.authorized = true
+        val res = syncAuthFail.uploadDocumentToDrive(doc3.id)
+        assertTrue(res.isFailure)
+        assertFalse(syncAuthFail.syncStatus.value.phase == SyncPhase.SYNCING)
+    }
+
+    @Test
+    fun `scenario 34 - Sticky note image encoding works, 6 large images chunk-sync cleanly, local remove hides everywhere keeping source, and cloud remove preserves Drive`() = runBlocking {
+        val deletedSources = mutableListOf<String?>()
+        val syncA = createCoordinator(
+            dbA,
+            tempDirA,
+            sourceDeleteHandler = { uri ->
+                deletedSources += uri
+                SourceDeleteResult.DELETED
+            }
+        )
+        val syncB = createCoordinator(dbB, tempDirB)
+
+        // 1. encodeStickyNoteImage handles a real bitmap file URI (no false-null inJustDecodeBounds failure)
+        val imgFile = File(tempDirA, "sample_note_photo.png")
+        val bmp = android.graphics.Bitmap.createBitmap(120, 90, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.CYAN)
+        imgFile.outputStream().use { out ->
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+        }
+        bmp.recycle()
+        val pdfManager = PdfDocumentManager(context)
+        val encodedRes = pdfManager.encodeStickyNoteImage(android.net.Uri.fromFile(imgFile))
+        assertTrue("Expected encodeStickyNoteImage success, got: ${encodedRes.exceptionOrNull()}", encodedRes.isSuccess)
+        assertTrue(encodedRes.getOrThrow().isNotBlank())
+
+        // 2. Unlimited sticky note images (6 x 70 KB = 420 KB > 300 KB Firestore limit) chunk-sync to Device B
+        val pdfNotes = writeSamplePdfFile(tempDirA, "many_images.pdf", "Many Images")
+        val notesDoc = (syncA.registerImportedPdf(
+            userId, "Many Images", "sha256_many_images_34", pdfNotes.length(), 3, pdfNotes, null, null
+        ) as ImportPdfOutcome.Imported).document
+        val sixImages = (0 until 6).map { i ->
+            val raw = ByteArray(50_000) { b -> ((b + i * 31) and 0xFF).toByte() }
+            android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP)
+        }
+        syncA.saveAnnotation(
+            PdfAnnotation(
+                id = "sticky_unlimited_34",
+                documentId = notesDoc.id,
+                userId = userId,
+                pageIndex = 0,
+                type = AnnotationType.STICKY_NOTE,
+                colorArgb = 0xFFFFD54FL,
+                strokeWidthNorm = 0.004f,
+                opacity = 1.0f,
+                payload = AnnotationPayload(bounds = NormRect(0.2f, 0.2f, 0.245f, 0.245f), images = sixImages),
+                textContent = "Six diagrams"
+            )
+        )
+        syncA.syncNow(userId)
+        // Verify every uploaded Firestore annotation doc satisfies the 300 KB payloadJson rule
+        val remoteAnns = cloudRemote.annotationsFor(notesDoc.id)
+        assertTrue(remoteAnns.size >= 2)
+        remoteAnns.forEach { ra ->
+            val encodedLen = AnnotationPayloadCodec.encode(ra.payload).length
+            assertTrue("Chunk payloadJson exceeded 300KB: $encodedLen", encodedLen <= 300_000)
+        }
+
+        syncB.syncNow(userId)
+        syncB.pullDocumentDetails(userId, notesDoc.id)
+        val notesOnB = syncB.observeAnnotations(userId, notesDoc.id).first()
+        // Companion chunks must NOT appear as standalone annotations
+        assertEquals(1, notesOnB.size)
+        val restoredImages = notesOnB.first().payload.images.mapNotNull {
+            PdfDocumentManager.readStickyImageBase64(context, it)
+        }
+        assertEquals(sixImages, restoredImages)
+
+        // 3. Local offline file: remove hides from BOTH Device A and Device B without deleting original device file
+        val localPdf1 = writeSamplePdfFile(tempDirA, "local_remove.pdf", "Local Remove")
+        val localDoc1 = (syncA.registerImportedPdf(
+            userId, "Local Remove", "sha256_local_remove_34", localPdf1.length(), 4, localPdf1, null, null,
+            sourceUri = "content://docs/local_remove"
+        ) as ImportPdfOutcome.Imported).document
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        assertTrue(syncB.observeDocuments(userId).first().any { it.id == localDoc1.id })
+
+        syncA.removeDocumentFromAppLocally(localDoc1)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        assertFalse(localPdf1.exists())
+        assertTrue(deletedSources.isEmpty())
+        assertTrue(syncA.observeDocuments(userId).first().none { it.id == localDoc1.id })
+        assertTrue(syncB.observeDocuments(userId).first().none { it.id == localDoc1.id })
+
+        // 4. Local offline file: delete hides from BOTH Device A and Device B AND deletes original device file
+        val localPdf2 = writeSamplePdfFile(tempDirA, "local_delete.pdf", "Local Delete")
+        val localDoc2 = (syncA.registerImportedPdf(
+            userId, "Local Delete", "sha256_local_delete_34", localPdf2.length(), 4, localPdf2, null, null,
+            sourceUri = "content://docs/local_delete"
+        ) as ImportPdfOutcome.Imported).document
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        assertEquals(SourceDeleteResult.DELETED, syncA.deleteDocumentFromDevice(localDoc2))
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        assertEquals(listOf("content://docs/local_delete"), deletedSources)
+        assertTrue(syncA.observeDocuments(userId).first().none { it.id == localDoc2.id })
+        assertTrue(syncB.observeDocuments(userId).first().none { it.id == localDoc2.id })
+
+        // 5. Cloud-synced file: remove from this device hides on Device A & deletes local copy, keeps Device B & Drive
+        val cloudPdf1 = writeSamplePdfFile(tempDirA, "cloud_local_rm.pdf", "Cloud Local Rm")
+        val cloudDoc1 = (syncA.registerImportedPdf(
+            userId, "Cloud Local Rm", "sha256_cloud_local_rm_34", cloudPdf1.length(), 6, cloudPdf1, null, null
+        ) as ImportPdfOutcome.Imported).document
+        assertTrue(syncA.uploadDocumentToDrive(cloudDoc1.id).isSuccess)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        val cloudDoc1OnB = syncB.observeDocument(cloudDoc1.id).first()!!
+        val offlineCopyB1 = syncB.ensurePdfDownloaded(cloudDoc1OnB).getOrThrow()
+
+        syncA.removeDocumentFromAppLocally(syncA.observeDocument(cloudDoc1.id).first()!!)
+        syncA.syncNow(userId)
+        assertFalse(cloudPdf1.exists())
+        assertTrue(syncA.observeDocuments(userId).first().none { it.id == cloudDoc1.id })
+        assertTrue(syncB.observeDocuments(userId).first().any { it.id == cloudDoc1.id })
+        assertTrue(offlineCopyB1.exists())
+        assertTrue(cloudDrive.downloadPdf(cloudDoc1OnB.driveFileId!!, File(tempDirB, "check_drive_1.pdf")).isSuccess)
+
+        // 6. Cloud-synced file: remove from ALL devices hides & deletes offline copies on A & B, but KEEPS Google Drive file
+        syncB.removeDocumentFromAppEverywhere(syncB.observeDocument(cloudDoc1.id).first()!!)
+        syncB.syncNow(userId)
+        syncA.syncNow(userId)
+        assertFalse(offlineCopyB1.exists())
+        assertTrue(syncA.observeDocuments(userId).first().none { it.id == cloudDoc1.id })
+        assertTrue(syncB.observeDocuments(userId).first().none { it.id == cloudDoc1.id })
+        assertTrue(
+            "Expected Google Drive copy to remain intact after Remove From All Devices",
+            cloudDrive.downloadPdf(cloudDoc1OnB.driveFileId!!, File(tempDirB, "check_drive_2.pdf")).isSuccess
+        )
+    }
+
+    @Test
+    fun `scenario 35 - cloud only surfaces removed drive docs until permanently deleted and local whiteboard persists per pdf`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+        val pdfFile = File(tempDirA, "cloud_only_35.pdf").apply {
+            writeBytes(ByteArray(2048) { (it % 251).toByte() })
+        }
+        val imported = (syncA.registerImportedPdf(
+            userId, "Cloud Only 35", "sha256_cloud_only_35", pdfFile.length(), 4, pdfFile, null, null
+        ) as ImportPdfOutcome.Imported).document
+        assertTrue(syncA.uploadDocumentToDrive(imported.id).isSuccess)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        val uploaded = syncA.observeDocument(imported.id).first()!!
+        val driveId = uploaded.driveFileId!!
+
+        // Removed locally on Device A -> hidden from All, still present in Cloud Only
+        syncA.removeDocumentFromAppLocally(uploaded)
+        assertTrue(syncA.observeDocuments(userId).first().none { it.id == imported.id })
+        assertTrue(syncA.observeAllCloudBackedDocuments(userId).first().any { it.id == imported.id })
+
+        // Removed from all devices (keep Drive) -> hidden from All on A & B, still visible in Cloud Only on both
+        syncB.removeDocumentFromAppEverywhere(syncB.observeDocument(imported.id).first()!!)
+        syncB.syncNow(userId)
+        syncA.syncNow(userId)
+        assertTrue(syncA.observeDocuments(userId).first().none { it.id == imported.id })
+        assertTrue(syncB.observeDocuments(userId).first().none { it.id == imported.id })
+        assertTrue(syncA.observeAllCloudBackedDocuments(userId).first().any { it.id == imported.id })
+        assertTrue(syncB.observeAllCloudBackedDocuments(userId).first().any { it.id == imported.id })
+
+        // Restore back to library on A -> reappears across devices
+        syncA.restoreCloudDocument(imported.id)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        assertTrue(syncA.observeDocuments(userId).first().any { it.id == imported.id })
+        assertTrue(syncB.observeDocuments(userId).first().any { it.id == imported.id })
+
+        // Permanent deletion clears driveFileId, deletes blob from Drive, and removes from Cloud Only everywhere
+        syncA.deleteDocument(syncA.observeDocument(imported.id).first()!!)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+        assertTrue(syncA.observeAllCloudBackedDocuments(userId).first().none { it.id == imported.id })
+        assertTrue(syncB.observeAllCloudBackedDocuments(userId).first().none { it.id == imported.id })
+        assertFalse(cloudDrive.downloadPdf(driveId, File(tempDirB, "should_be_gone_35.pdf")).isSuccess)
+
+        // Local rough whiteboard persists strictly per PDF ID with background, lock, zoom/pan, and strokes
+        val appContext = ApplicationProvider.getApplicationContext<Context>()
+        val stroke = WhiteboardStroke(
+            id = "s1",
+            colorArgb = 0xFF2563EBL,
+            widthWorld = 4.5f,
+            points = listOf(10f to 20f, 35f to 50f)
+        )
+        val savedA = WhiteboardSnapshot(
+            bgPreset = WhiteboardBgPreset.WARM,
+            isLocked = true,
+            hasCustomFrame = true,
+            xDp = 120f,
+            yDp = 180f,
+            widthDp = 280f,
+            heightDp = 300f,
+            panX = -42f,
+            panY = 64f,
+            zoom = 1.75f,
+            penColorArgb = 0xFF2563EBL,
+            penWidthWorld = 4.5f,
+            strokes = listOf(stroke)
+        )
+        LocalWhiteboardStore.save(appContext, "wb_doc_alpha", savedA)
+        val loadedA = LocalWhiteboardStore.load(appContext, "wb_doc_alpha")
+        val loadedB = LocalWhiteboardStore.load(appContext, "wb_doc_beta")
+        assertEquals(WhiteboardBgPreset.WARM, loadedA.bgPreset)
+        assertTrue(loadedA.isLocked)
+        assertEquals(1.75f, loadedA.zoom, 0.001f)
+        assertEquals(-42f, loadedA.panX, 0.001f)
+        assertEquals(1, loadedA.strokes.size)
+        assertEquals(2, loadedA.strokes.first().points.size)
+        assertEquals(WhiteboardBgPreset.DAY, loadedB.bgPreset)
+        assertTrue(loadedB.strokes.isEmpty())
+
+        // Off-screen clamping allows dragging partially outside while keeping recoverable grab margin visible
+        val clampedLeft = clampWhiteboardPositionPx(
+            rawX = -500f, rawY = 200f,
+            boardW = 300f, boardH = 300f,
+            containerW = 1000f, containerH = 1800f,
+            minVisibleX = 64f, minVisibleY = 48f
+        )
+        assertEquals(-236f, clampedLeft.x, 0.01f)
+        assertTrue(clampedLeft.x + 300f >= 64f)
+
+        val clampedRightTop = clampWhiteboardPositionPx(
+            rawX = 1400f, rawY = -120f,
+            boardW = 300f, boardH = 300f,
+            containerW = 1000f, containerH = 1800f,
+            minVisibleX = 64f, minVisibleY = 48f
+        )
+        assertEquals(936f, clampedRightTop.x, 0.01f)
+        assertEquals(0f, clampedRightTop.y, 0.01f)
+    }
+
+    @Test
+    fun `scenario 36 - sticky note images preserve exact original bytes and large single image syncs losslessly across parts`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+        val pdfManager = PdfDocumentManager(context)
+
+        // 1. encodeStickyNoteImage preserves exact PNG bytes with zero resize or re-compression
+        val origFile = File(tempDirA, "lossless_diagram_36.png")
+        val bmp = android.graphics.Bitmap.createBitmap(240, 160, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.MAGENTA)
+        origFile.outputStream().use { out ->
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+        }
+        bmp.recycle()
+        val expectedOrigBytes = origFile.readBytes()
+        val storedRef = pdfManager.encodeStickyNoteImage(android.net.Uri.fromFile(origFile)).getOrThrow()
+        assertTrue(storedRef.startsWith(PdfDocumentManager.STICKY_IMAGE_REF_PREFIX))
+        val storedBase64 = PdfDocumentManager.readStickyImageBase64(context, storedRef)!!
+        org.junit.Assert.assertArrayEquals(expectedOrigBytes, android.util.Base64.decode(storedBase64, android.util.Base64.NO_WRAP))
+
+        // 2. A single large original image (600 KB raw -> ~800 KB base64) plus a small image syncs bit-for-bit across sliced Firestore chunks
+        val pdfFile = writeSamplePdfFile(tempDirA, "lossless_sync_36.pdf", "Lossless 36")
+        val doc = (syncA.registerImportedPdf(
+            userId, "Lossless 36", "sha256_lossless_36", pdfFile.length(), 2, pdfFile, null, null
+        ) as ImportPdfOutcome.Imported).document
+        val largeRaw = ByteArray(600_000) { i -> ((i * 73 + 19) and 0xFF).toByte() }
+        val smallRaw = ByteArray(12_000) { i -> ((i * 17 + 5) and 0xFF).toByte() }
+        val largeB64 = android.util.Base64.encodeToString(largeRaw, android.util.Base64.NO_WRAP)
+        val smallB64 = android.util.Base64.encodeToString(smallRaw, android.util.Base64.NO_WRAP)
+
+        syncA.saveAnnotation(
+            PdfAnnotation(
+                id = "sticky_lossless_36",
+                documentId = doc.id,
+                userId = userId,
+                pageIndex = 0,
+                type = AnnotationType.STICKY_NOTE,
+                colorArgb = 0xFFFFD54FL,
+                strokeWidthNorm = 0.004f,
+                opacity = 1.0f,
+                payload = AnnotationPayload(bounds = NormRect(0.1f, 0.1f, 0.15f, 0.15f), images = listOf(largeB64, smallB64)),
+                textContent = "Full resolution diagram"
+            )
+        )
+        syncA.syncNow(userId)
+
+        val remoteAnns = cloudRemote.annotationsFor(doc.id)
+        assertTrue("Expected multi-part remote chunks, got ${remoteAnns.size}", remoteAnns.size >= 4)
+        remoteAnns.forEach { ra ->
+            val len = AnnotationPayloadCodec.encode(ra.payload).length
+            assertTrue("Remote payloadJson exceeded 300KB rule: $len", len <= 300_000)
+        }
+
+        syncB.syncNow(userId)
+        syncB.pullDocumentDetails(userId, doc.id)
+        val syncedNotes = syncB.observeAnnotations(userId, doc.id).first()
+        assertEquals(1, syncedNotes.size)
+        val restored = syncedNotes.first().payload.images.mapNotNull {
+            PdfDocumentManager.readStickyImageBase64(context, it)
+        }
+        assertEquals(2, restored.size)
+        assertEquals(largeB64, restored[0])
+        assertEquals(smallB64, restored[1])
+    }
+
+    @Test
+    fun `scenario 37 - deleteDocumentFromDriveOnly deletes Drive blob while keeping local copies on devices`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+
+        val pdfFile = writeSamplePdfFile(tempDirA, "drive_only_del_37.pdf", "Drive Only 37")
+        val imported = (syncA.registerImportedPdf(
+            userId, "Drive Only 37", "sha256_drive_only_del_37", pdfFile.length(), 3, pdfFile, null, null
+        ) as ImportPdfOutcome.Imported).document
+        assertTrue(syncA.uploadDocumentToDrive(imported.id).isSuccess)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        val onB = syncB.observeDocument(imported.id).first()!!
+        val driveId = onB.driveFileId!!
+        val offlineCopyB = syncB.ensurePdfDownloaded(onB).getOrThrow()
+        assertTrue(pdfFile.exists())
+        assertTrue(offlineCopyB.exists())
+
+        syncA.deleteDocumentFromDriveOnly(syncA.observeDocument(imported.id).first()!!)
+        syncA.syncNow(userId)
+        syncB.syncNow(userId)
+
+        // Drive copy is deleted and no longer listed in Cloud Only
+        assertFalse(cloudDrive.downloadPdf(driveId, File(tempDirA, "check_deleted_37.pdf")).isSuccess)
+        assertTrue(syncA.observeAllCloudBackedDocuments(userId).first().none { it.id == imported.id })
+        assertTrue(syncB.observeAllCloudBackedDocuments(userId).first().none { it.id == imported.id })
+
+        // Local copies and library entries remain intact as LOCAL_ONLY on both A and B
+        val afterA = syncA.observeDocument(imported.id).first()!!
+        val afterB = syncB.observeDocument(imported.id).first()!!
+        assertFalse(afterA.deleted)
+        assertFalse(afterB.deleted)
+        org.junit.Assert.assertNull(afterA.driveFileId)
+        org.junit.Assert.assertNull(afterB.driveFileId)
+        assertEquals(DownloadState.LOCAL_ONLY, afterA.downloadState)
+        assertEquals(DownloadState.LOCAL_ONLY, afterB.downloadState)
+        assertTrue(pdfFile.exists())
+        assertTrue(offlineCopyB.exists())
     }
 }
 
@@ -1057,9 +1863,11 @@ private class InMemoryCloudRemote : CloudSyncRemoteDataSource {
         return Result.success(Unit)
     }
 
-    override suspend fun upsertDocument(doc: PdfDoc): Result<Unit> {
+    override suspend fun upsertDocument(doc: PdfDoc, clearDriveFileId: Boolean): Result<Unit> {
         if (failWrites) return Result.failure(IllegalStateException("Offline"))
-        val cloudOnly = doc.copy(localFilePath = null, thumbnailPath = null)
+        val existing = docs.value[doc.id]
+        val resolvedDriveId = doc.driveFileId ?: if (doc.deleted || clearDriveFileId) null else existing?.driveFileId
+        val cloudOnly = doc.copy(driveFileId = resolvedDriveId, localFilePath = null, thumbnailPath = null)
         docs.value = docs.value + (doc.id to cloudOnly)
         return Result.success(Unit)
     }

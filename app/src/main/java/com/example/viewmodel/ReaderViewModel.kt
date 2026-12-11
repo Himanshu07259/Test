@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.sync.SyncCoordinator
@@ -14,6 +15,7 @@ import com.example.model.PdfAnnotation
 import com.example.model.PdfDoc
 import com.example.model.PdfOutlineItem
 import com.example.model.PdfSearchResult
+import com.example.model.ReaderColorMode
 import com.example.model.ReadingPreferences
 import com.example.model.ScrollMode
 import com.example.model.SyncStatusUi
@@ -32,6 +34,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -66,10 +69,13 @@ data class ReaderUiState(
     val pageCount: Int = 0,
     val currentPage: Int = 0,
     val zoomScale: Float = 1.0f, // 1.0f == Fit-to-Width minimum
-    val isZoomLocked: Boolean = false,
+    val isMoveLocked: Boolean = false,
     val fitPreset: FitPreset = FitPreset.FIT_WIDTH,
     val scrollMode: ScrollMode = ScrollMode.VERTICAL_CONTINUOUS,
     val rotationDegrees: Int = 0,
+    val colorMode: ReaderColorMode = ReaderColorMode.DAY,
+    val isPageBarEnabled: Boolean = true,
+    val isToolsBarEnabled: Boolean = true,
     val pageSpacingDp: Int = 12,
     val isFullscreen: Boolean = false,
     val activeTool: AnnotationTool = AnnotationTool.READ_PAN,
@@ -115,11 +121,18 @@ class ReaderViewModel(
     private val _isLoadingPdf = MutableStateFlow(true)
     private val _loadError = MutableStateFlow<String?>(null)
     private val _currentPage = MutableStateFlow(0)
-    private val _zoomScale = MutableStateFlow(1.0f)
-    private val _isZoomLocked = MutableStateFlow(false)
-    private val _fitPreset = MutableStateFlow(FitPreset.FIT_WIDTH)
-    private val _scrollMode = MutableStateFlow(ScrollMode.VERTICAL_CONTINUOUS)
-    private val _rotationDegrees = MutableStateFlow(0)
+    private val _zoomScale = MutableStateFlow(pdfManager.getLocalZoomScale(docId) ?: 1.0f)
+    private val _isMoveLocked = MutableStateFlow(pdfManager.isMoveLocked(docId))
+    private val _fitPreset = MutableStateFlow(
+        pdfManager.getFitPresetName(docId)
+            ?.let { runCatching { FitPreset.valueOf(it) }.getOrNull() }
+            ?: FitPreset.FIT_WIDTH
+    )
+    private val _scrollMode = MutableStateFlow(pdfManager.getLocalScrollMode(docId) ?: ScrollMode.VERTICAL_CONTINUOUS)
+    private val _rotationDegrees = MutableStateFlow(pdfManager.getLocalRotationDegrees(docId) ?: 0)
+    private val _colorMode = MutableStateFlow(pdfManager.getReaderColorMode(docId))
+    private val _isPageBarEnabled = MutableStateFlow(pdfManager.isPageBarEnabled(docId))
+    private val _isToolsBarEnabled = MutableStateFlow(pdfManager.isToolsBarEnabled(docId))
     private val _isFullscreen = MutableStateFlow(false)
     private val _activeTool = MutableStateFlow(AnnotationTool.READ_PAN)
     private val _penColorArgb = MutableStateFlow(0xFF1E293B)
@@ -169,6 +182,24 @@ class ReaderViewModel(
         listOf(q, searching, res, idx, out)
     }
 
+    private data class ReaderChromeFlags(
+        val isFullscreen: Boolean,
+        val isMoveLocked: Boolean,
+        val colorMode: ReaderColorMode,
+        val isPageBarEnabled: Boolean,
+        val isToolsBarEnabled: Boolean
+    )
+
+    private val chromeFlagsFlow = combine(
+        _isFullscreen,
+        _isMoveLocked,
+        _colorMode,
+        _isPageBarEnabled,
+        _isToolsBarEnabled
+    ) { fs, locked, mode, pageBar, toolsBar ->
+        ReaderChromeFlags(fs, locked, mode, pageBar, toolsBar)
+    }
+
     private val viewportFlow = combine(
         _currentPage,
         _zoomScale,
@@ -177,7 +208,7 @@ class ReaderViewModel(
         _rotationDegrees
     ) { page, zoom, fit, mode, rot ->
         listOf(page, zoom, fit, mode, rot)
-    }.combine(combine(_isFullscreen, _isZoomLocked) { fs, locked -> fs to locked }) { list, flags -> list to flags }
+    }.combine(chromeFlagsFlow) { list, flags -> list to flags }
 
     val uiState: StateFlow<ReaderUiState> = combine(
         syncCoordinator.observeDocument(docId),
@@ -202,13 +233,14 @@ class ReaderViewModel(
         @Suppress("UNCHECKED_CAST")
         val loadAndSel = arr[5] as List<Any?>
         @Suppress("UNCHECKED_CAST")
-        val vpPair = arr[6] as Pair<List<Any>, Pair<Boolean, Boolean>>
+        val vpPair = arr[6] as Pair<List<Any>, ReaderChromeFlags>
         @Suppress("UNCHECKED_CAST")
         val toolPair = arr[7] as Pair<List<Any>, Triple<Float, Float, Pair<Boolean, Boolean>>>
         @Suppress("UNCHECKED_CAST")
         val searchList = arr[8] as List<Any>
 
         val vp = vpPair.first
+        val chromeFlags = vpPair.second
         val tools = toolPair.first
         val toolExtra = toolPair.second
 
@@ -219,12 +251,15 @@ class ReaderViewModel(
             pageCount = renderSession?.pageCount ?: (doc?.pageCount ?: 0),
             currentPage = vp[0] as Int,
             zoomScale = vp[1] as Float,
-            isZoomLocked = vpPair.second.second,
+            isMoveLocked = chromeFlags.isMoveLocked,
             fitPreset = vp[2] as FitPreset,
             scrollMode = vp[3] as ScrollMode,
             rotationDegrees = vp[4] as Int,
+            colorMode = chromeFlags.colorMode,
+            isPageBarEnabled = chromeFlags.isPageBarEnabled,
+            isToolsBarEnabled = chromeFlags.isToolsBarEnabled,
             pageSpacingDp = prefs.pageSpacingDp,
-            isFullscreen = vpPair.second.first,
+            isFullscreen = chromeFlags.isFullscreen,
             activeTool = tools[0] as AnnotationTool,
             penColorArgb = tools[1] as Long,
             penWidthNorm = tools[2] as Float,
@@ -277,9 +312,19 @@ class ReaderViewModel(
                 if (!initializedFromDoc) {
                     initializedFromDoc = true
                     _currentPage.value = currentDoc.lastReadPage.coerceAtLeast(0)
-                    _zoomScale.value = currentDoc.lastZoomScale.coerceIn(1.0f, 5.0f)
-                    _scrollMode.value = currentDoc.scrollMode
-                    _rotationDegrees.value = currentDoc.rotationDegrees
+                    if (syncCoordinator.isSyncViewingSettingsEnabled(userId)) {
+                        _zoomScale.value = currentDoc.lastZoomScale.coerceIn(1.0f, 5.0f)
+                        _scrollMode.value = currentDoc.scrollMode
+                        _rotationDegrees.value = currentDoc.rotationDegrees
+                    } else {
+                        val defaultMode = syncCoordinator.observePreferences(userId).first().defaultScrollMode
+                        _zoomScale.value = pdfManager.getLocalZoomScale(docId) ?: 1.0f
+                        _scrollMode.value = pdfManager.getLocalScrollMode(docId) ?: defaultMode
+                        _rotationDegrees.value = pdfManager.getLocalRotationDegrees(docId) ?: 0
+                    }
+                    if (!currentDoc.hasOpened) {
+                        syncCoordinator.markDocumentOpened(docId)
+                    }
                 }
                 if (renderSession == null) {
                     val fileResult = syncCoordinator.ensurePdfDownloaded(currentDoc)
@@ -288,7 +333,8 @@ class ReaderViewModel(
                             try {
                                 localPdfFile = file
                                 val (session, engine) = withContext(Dispatchers.IO) {
-                                    PdfRenderSession(file) to PdfTextEngine(file)
+                                    val pdfBoxTempDir = File(pdfManager.exportDir, "pdfbox_tmp")
+                                    PdfRenderSession(file) to PdfTextEngine(file, pdfBoxTempDir)
                                 }
                                 renderSession = session
                                 textEngine = engine
@@ -297,8 +343,10 @@ class ReaderViewModel(
                                 _loadError.value = null
                                 _isLoadingPdf.value = false
                                 _pageNavigationRequest.tryEmit(safePage)
-                                launch {
-                                    _outline.value = engine.extractOutline()
+                                if (file.length() <= 100L * 1024L * 1024L) {
+                                    launch {
+                                        _outline.value = engine.extractOutline()
+                                    }
                                 }
                             } catch (e: CancellationException) {
                                 throw e
@@ -350,28 +398,50 @@ class ReaderViewModel(
      * ReadEra-style zoom clamping: 1.0f (fit-to-width) is strictly enforced as the minimum zoom.
      */
     fun updateZoomScale(newScale: Float) {
-        if (_isZoomLocked.value) return
         val clamped = newScale.coerceIn(1.0f, 5.0f)
         if (kotlin.math.abs(_zoomScale.value - clamped) > 0.005f) {
             _zoomScale.value = clamped
+            pdfManager.setLocalZoomScale(docId, clamped)
             persistProgress()
         }
     }
 
-    fun toggleZoomLock() {
-        val next = !_isZoomLocked.value
-        _isZoomLocked.value = next
-        val pct = (_zoomScale.value * 100f).toInt()
+    fun toggleMoveLock() {
+        val next = !_isMoveLocked.value
+        _isMoveLocked.value = next
+        pdfManager.setMoveLocked(docId, next)
         viewModelScope.launch {
-            _events.emit(if (next) "Zoom locked at $pct%" else "Zoom unlocked")
+            _events.emit(if (next) "Horizontal movement locked" else "Horizontal movement unlocked")
+        }
+    }
+
+    fun setColorMode(mode: ReaderColorMode) {
+        _colorMode.value = mode
+        pdfManager.setReaderColorMode(docId, mode)
+    }
+
+    fun togglePageBar() {
+        val next = !_isPageBarEnabled.value
+        _isPageBarEnabled.value = next
+        pdfManager.setPageBarEnabled(docId, next)
+    }
+
+    fun toggleToolsBar() {
+        val next = !_isToolsBarEnabled.value
+        _isToolsBarEnabled.value = next
+        pdfManager.setToolsBarEnabled(docId, next)
+        if (!next && _activeTool.value != AnnotationTool.READ_PAN) {
+            _activeTool.value = AnnotationTool.READ_PAN
+            _selectedAnnotationId.value = null
         }
     }
 
     fun setFitPreset(preset: FitPreset) {
-        if (_isZoomLocked.value) return
         _fitPreset.value = preset
+        pdfManager.setFitPresetName(docId, preset.name)
         if (preset == FitPreset.FIT_WIDTH) {
             _zoomScale.value = 1.0f
+            pdfManager.setLocalZoomScale(docId, 1.0f)
             persistProgress()
         }
     }
@@ -383,12 +453,15 @@ class ReaderViewModel(
             ScrollMode.VERTICAL_CONTINUOUS
         }
         _scrollMode.value = next
+        pdfManager.setLocalScrollMode(docId, next)
         _pageNavigationRequest.tryEmit(_currentPage.value)
         persistProgress()
     }
 
     fun rotatePages() {
-        _rotationDegrees.value = (_rotationDegrees.value + 90) % 360
+        val next = (_rotationDegrees.value + 90) % 360
+        _rotationDegrees.value = next
+        pdfManager.setLocalRotationDegrees(docId, next)
         persistProgress()
     }
 
@@ -416,13 +489,20 @@ class ReaderViewModel(
 
     private fun persistProgress() {
         viewModelScope.launch {
-            syncCoordinator.updateReadingProgress(
-                docId = docId,
-                lastReadPage = _currentPage.value,
-                lastZoomScale = _zoomScale.value,
-                scrollMode = _scrollMode.value,
-                rotationDegrees = _rotationDegrees.value
-            )
+            if (syncCoordinator.isSyncViewingSettingsEnabled(userId)) {
+                syncCoordinator.updateReadingProgress(
+                    docId = docId,
+                    lastReadPage = _currentPage.value,
+                    lastZoomScale = _zoomScale.value,
+                    scrollMode = _scrollMode.value,
+                    rotationDegrees = _rotationDegrees.value
+                )
+            } else {
+                syncCoordinator.updatePageProgressOnly(
+                    docId = docId,
+                    lastReadPage = _currentPage.value
+                )
+            }
         }
     }
 
@@ -510,9 +590,15 @@ class ReaderViewModel(
         _textSelection.value = null
     }
 
-    fun commitTextMarkup(type: AnnotationType, colorArgb: Long, noteText: String? = null) {
+    fun commitTextMarkup(
+        type: AnnotationType,
+        colorArgb: Long,
+        noteText: String? = null,
+        noteImages: List<String> = emptyList()
+    ) {
         val sel = _textSelection.value ?: return
         if (sel.rects.isEmpty()) return
+        val cleanImages = noteImages.filter { it.isNotBlank() }
         val ann = PdfAnnotation(
             id = UUID.randomUUID().toString(),
             documentId = docId,
@@ -522,7 +608,7 @@ class ReaderViewModel(
             colorArgb = colorArgb,
             strokeWidthNorm = 0.0035f,
             opacity = if (type == AnnotationType.TEXT_HIGHLIGHT) 0.42f else 0.95f,
-            payload = AnnotationPayload(rects = sel.rects),
+            payload = AnnotationPayload(rects = sel.rects, images = cleanImages),
             textContent = noteText?.takeIf { it.isNotBlank() },
             anchorText = sel.selectedText.take(4000),
             updatedByDeviceId = syncCoordinator.currentDeviceId
@@ -530,6 +616,9 @@ class ReaderViewModel(
         _textSelection.value = null
         pushNewAnnotation(ann)
     }
+
+    suspend fun encodeStickyNoteImage(uri: Uri): Result<String> =
+        pdfManager.encodeStickyNoteImage(uri)
 
     // --- Drawing, Shapes, Notes, Select/Move/Resize, Erase, Undo/Redo ---
 
@@ -594,9 +683,11 @@ class ReaderViewModel(
         normX: Float,
         normY: Float,
         text: String,
-        colorArgb: Long = _highlighterColorArgb.value
+        colorArgb: Long = _highlighterColorArgb.value,
+        images: List<String> = emptyList()
     ) {
-        if (text.isBlank()) return
+        val cleanImages = if (isStickyPin) images.filter { it.isNotBlank() } else emptyList()
+        if (text.isBlank() && cleanImages.isEmpty()) return
         val w = if (isStickyPin) 0.045f else 0.28f
         val h = if (isStickyPin) 0.045f else 0.08f
         val left = (normX - w / 2f).coerceIn(0f, 1f - w)
@@ -610,7 +701,7 @@ class ReaderViewModel(
             colorArgb = colorArgb,
             strokeWidthNorm = 0.003f,
             opacity = 1.0f,
-            payload = AnnotationPayload(bounds = NormRect(left, top, left + w, top + h)),
+            payload = AnnotationPayload(bounds = NormRect(left, top, left + w, top + h), images = cleanImages),
             textContent = text.trim(),
             updatedByDeviceId = syncCoordinator.currentDeviceId
         )
@@ -675,9 +766,19 @@ class ReaderViewModel(
     fun updateAnnotationStyleOrText(
         before: PdfAnnotation,
         colorArgb: Long = before.colorArgb,
-        textContent: String? = before.textContent
+        textContent: String? = before.textContent,
+        images: List<String>? = null
     ) {
-        val updated = before.copy(colorArgb = colorArgb, textContent = textContent)
+        val nextPayload = if (images != null) {
+            before.payload.copy(images = images.filter { it.isNotBlank() })
+        } else {
+            before.payload
+        }
+        val updated = before.copy(
+            colorArgb = colorArgb,
+            textContent = textContent,
+            payload = nextPayload
+        )
         updateAnnotationWithUndo(before, updated)
     }
 

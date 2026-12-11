@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.FilterNone
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
@@ -141,12 +142,14 @@ fun SyncCenterSheet(
     userEmail: String?,
     syncStatus: SyncStatusUi,
     preferences: ReadingPreferences,
+    syncViewingSettings: Boolean,
     connectedDevices: List<ConnectedDevice>,
     currentDeviceId: String,
     onDismiss: () -> Unit,
     onSyncNow: () -> Unit,
     onAuthorizeDrive: () -> Unit,
     onUpdatePreferences: ((ReadingPreferences) -> ReadingPreferences) -> Unit,
+    onToggleSyncViewingSettings: (Boolean) -> Unit,
     onClearCache: () -> Unit,
     onRemoveDevice: (String) -> Unit,
     onSignOut: () -> Unit
@@ -298,6 +301,15 @@ fun SyncCenterSheet(
             // Reading & Sync Settings
             Text("Reading & Sync Settings", style = MaterialTheme.typography.titleMedium)
 
+            SettingSwitchRow(
+                title = "Sync App & Viewing Settings",
+                subtitle = "Sync theme, screen-on, scroll mode, zoom, and rotation across devices. PDFs and highlights always sync.",
+                checked = syncViewingSettings,
+                icon = Icons.Filled.Sync,
+                switchModifier = Modifier.testTag("setting_sync_viewing_settings"),
+                onCheckedChange = onToggleSyncViewingSettings
+            )
+
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Default Scrolling Mode", style = MaterialTheme.typography.bodyMedium)
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -337,14 +349,6 @@ fun SyncCenterSheet(
                 checked = preferences.wifiOnlySync,
                 icon = Icons.Filled.Wifi,
                 onCheckedChange = { checked -> onUpdatePreferences { it.copy(wifiOnlySync = checked) } }
-            )
-
-            SettingSwitchRow(
-                title = "Auto-Download Cloud PDFs",
-                subtitle = "Automatically cache PDFs added on other devices",
-                checked = preferences.autoDownloadCloudPdfs,
-                icon = Icons.Filled.CloudSync,
-                onCheckedChange = { checked -> onUpdatePreferences { it.copy(autoDownloadCloudPdfs = checked) } }
             )
 
             SettingSwitchRow(

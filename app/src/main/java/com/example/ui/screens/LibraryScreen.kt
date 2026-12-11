@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.app.Activity
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +30,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
@@ -44,10 +46,13 @@ import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RemoveCircleOutline
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -55,6 +60,8 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarOutline
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,10 +70,12 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -100,8 +109,10 @@ import com.example.auth.DriveAuthorizationHelper
 import com.example.model.DownloadState
 import com.example.model.Folder
 import com.example.model.PdfDoc
+import com.example.pdf.DeviceLocalPdf
 import com.example.ui.components.SyncCenterSheet
 import com.example.ui.components.SyncStatusPill
+import com.example.ui.components.formatStorageBytes
 import com.example.viewmodel.DriveAuthRequest
 import com.example.viewmodel.LibraryFilterOption
 import com.example.viewmodel.LibrarySortOption
@@ -110,6 +121,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -134,7 +147,11 @@ fun LibraryScreen(
     var renamingFolder by remember { mutableStateOf<Folder?>(null) }
     var renamingDoc by remember { mutableStateOf<PdfDoc?>(null) }
     var movingDoc by remember { mutableStateOf<PdfDoc?>(null) }
+    var infoDoc by remember { mutableStateOf<PdfDoc?>(null) }
+    var infoDeviceLocal by remember { mutableStateOf<DeviceLocalPdf?>(null) }
+    var removingFromAppDoc by remember { mutableStateOf<PdfDoc?>(null) }
     var deletingDoc by remember { mutableStateOf<PdfDoc?>(null) }
+    var deletingDeviceLocal by remember { mutableStateOf<DeviceLocalPdf?>(null) }
     var deletingFolder by remember { mutableStateOf<Folder?>(null) }
     var pendingDriveAuthRequest by remember { mutableStateOf<DriveAuthRequest?>(null) }
 
@@ -143,6 +160,14 @@ fun LibraryScreen(
     ) { uri ->
         if (uri != null) {
             viewModel.importPdf(uri)
+        }
+    }
+
+    val folderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.addLinkedLocalFolder(treeUri)
         }
     }
 
@@ -401,8 +426,63 @@ fun LibraryScreen(
                 }
             }
 
+            if (state.filterOption == LibraryFilterOption.LOCAL_FILES) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { folderTreeLauncher.launch(null) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("add_local_folder_button")
+                    ) {
+                        Icon(Icons.Filled.CreateNewFolder, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Add Phone Folder", style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(
+                        onClick = viewModel::refreshDeviceLocalPdfs,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .testTag("refresh_local_files_button")
+                    ) {
+                        if (state.isScanningLocalFiles) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Filled.Refresh, "Rescan local PDFs", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    state.linkedLocalFolders.forEach { (uriStr, label) ->
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Filled.Folder, null, modifier = Modifier.size(14.dp))
+                                Text(label, style = MaterialTheme.typography.labelSmall)
+                                Icon(
+                                    Icons.Filled.Close,
+                                    "Remove $label",
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable { viewModel.removeLinkedLocalFolder(uriStr) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Drive banner prompt when Google Drive App Folder is not yet authorized
-            if (!state.syncStatus.driveAuthorized && state.syncStatus.isOnline) {
+            if (!state.syncStatus.driveAuthorized && state.syncStatus.isOnline && state.filterOption != LibraryFilterOption.LOCAL_FILES) {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = MaterialTheme.shapes.medium,
@@ -445,7 +525,7 @@ fun LibraryScreen(
                 }
             }
 
-            if (state.childFolders.isEmpty() && state.documents.isEmpty()) {
+            if (state.childFolders.isEmpty() && state.documents.isEmpty() && state.deviceLocalPdfs.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -481,6 +561,7 @@ fun LibraryScreen(
                         Text(
                             text = when {
                                 state.searchQuery.isNotBlank() -> "No matching PDFs or folders"
+                                state.filterOption == LibraryFilterOption.LOCAL_FILES -> "No unopened local PDFs"
                                 state.filterOption == LibraryFilterOption.FAVORITES -> "No favorite PDFs yet"
                                 state.filterOption == LibraryFilterOption.LOCAL_UNUPLOADED -> "No local unuploaded PDFs on this device"
                                 state.filterOption == LibraryFilterOption.UNSYNCED -> "Everything is synced"
@@ -492,8 +573,9 @@ fun LibraryScreen(
                         Text(
                             text = when {
                                 state.searchQuery.isNotBlank() -> "Try a different keyword or clear your search filter."
+                                state.filterOption == LibraryFilterOption.LOCAL_FILES -> "Unopened PDFs stored on your device appear here. Tap Add Phone Folder to include folders like Downloads or Documents. Imported PDFs appear in All and Local Only."
                                 state.filterOption == LibraryFilterOption.FAVORITES -> "Use the 3-dots menu on any PDF card to add it to Favorites."
-                                state.filterOption == LibraryFilterOption.LOCAL_UNUPLOADED -> "Locally imported PDFs that have not been uploaded to Google Drive appear here."
+                                state.filterOption == LibraryFilterOption.LOCAL_UNUPLOADED -> "Locally imported PDFs that have not been uploaded to Google Drive yet appear here."
                                 state.filterOption == LibraryFilterOption.UNSYNCED -> "Paused PDFs or documents with pending sync changes appear here."
                                 state.filterOption == LibraryFilterOption.OTHER_DEVICES -> "PDFs imported on your other devices that have not been uploaded to Google Drive yet will appear here."
                                 else -> "Tap Import PDF to add textbooks, papers, or problem sets. Everything syncs across your devices."
@@ -521,10 +603,16 @@ fun LibraryScreen(
                     }
                     items(state.documents, key = { "doc_${it.id}" }) { doc ->
                         val annCount = state.annotationCounts[doc.id] ?: 0
+                        val thumbnailsOnly = state.filterOption == LibraryFilterOption.LOCAL_FILES &&
+                            !doc.hasOpened && doc.driveFileId.isNullOrBlank()
+                        val isRemovedOrHidden = doc.deleted || doc.id in state.locallyHiddenDocIds
                         DocumentCard(
                             doc = doc,
                             annotationCount = annCount,
                             isDownloading = state.openingDocId == doc.id || doc.downloadState == DownloadState.DOWNLOADING,
+                            thumbnailsOnly = thumbnailsOnly,
+                            isRemovedOrHidden = isRemovedOrHidden,
+                            onRestore = { viewModel.restoreDocument(doc) },
                             onClick = {
                                 viewModel.openDocument(doc, onReadyToOpen = onOpenDocument)
                             },
@@ -553,7 +641,23 @@ fun LibraryScreen(
                                     context.startActivity(Intent.createChooser(shareIntent, "Share ${doc.title}"))
                                 }
                             },
+                            onInfo = { infoDoc = doc },
+                            onRemoveFromApp = { removingFromAppDoc = doc },
                             onDelete = { deletingDoc = doc }
+                        )
+                    }
+                    items(state.deviceLocalPdfs, key = { "local_ext_${it.uriString}" }) { localItem ->
+                        DeviceLocalPdfCard(
+                            item = localItem,
+                            onLoadThumbnail = { viewModel.loadLocalPdfThumbnail(localItem.uriString, localItem.thumbnailPath) },
+                            onClick = {
+                                viewModel.openDeviceLocalPdf(localItem, onReadyToOpen = onOpenDocument)
+                            },
+                            onUploadToDrive = {
+                                viewModel.uploadDeviceLocalPdfToDrive(localItem)
+                            },
+                            onInfo = { infoDeviceLocal = localItem },
+                            onDelete = { deletingDeviceLocal = localItem }
                         )
                     }
                 }
@@ -566,6 +670,7 @@ fun LibraryScreen(
             userEmail = userEmail,
             syncStatus = state.syncStatus,
             preferences = state.preferences,
+            syncViewingSettings = state.syncViewingSettings,
             connectedDevices = state.connectedDevices,
             currentDeviceId = currentDeviceId,
             onDismiss = { showSyncSheet = false },
@@ -588,6 +693,7 @@ fun LibraryScreen(
                 }
             },
             onUpdatePreferences = viewModel::updatePreferences,
+            onToggleSyncViewingSettings = viewModel::setSyncViewingSettings,
             onClearCache = viewModel::clearLocalCache,
             onRemoveDevice = viewModel::removeConnectedDevice,
             onSignOut = {
@@ -648,19 +754,184 @@ fun LibraryScreen(
         )
     }
 
+    infoDoc?.let { doc ->
+        DocumentInfoDialog(
+            doc = doc,
+            annotationCount = state.annotationCounts[doc.id] ?: 0,
+            onDismiss = { infoDoc = null }
+        )
+    }
+
+    infoDeviceLocal?.let { item ->
+        val locationText = remember(item.uriString) { viewModel.resolveDeviceLocalLocation(item) }
+        DeviceLocalInfoDialog(
+            item = item,
+            location = locationText,
+            onDismiss = { infoDeviceLocal = null }
+        )
+    }
+
+    removingFromAppDoc?.let { doc ->
+        val hasDriveCopy = !doc.driveFileId.isNullOrBlank()
+        AlertDialog(
+            onDismissRequest = { removingFromAppDoc = null },
+            title = { Text("Remove \"${doc.title}\" from app?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (hasDriveCopy) {
+                        Text(
+                            text = "This removes the PDF from the app and deletes its offline copy without deleting the file from Google Drive or your device storage.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.removeFromAppLocally(doc)
+                                removingFromAppDoc = null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("remove_app_local_button")
+                        ) {
+                            Text("Remove From This Device")
+                        }
+                        Button(
+                            onClick = {
+                                viewModel.removeFromAppEverywhere(doc)
+                                removingFromAppDoc = null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("remove_app_everywhere_button")
+                        ) {
+                            Text("Remove From All Devices (Keep Drive)")
+                        }
+                    } else {
+                        Text(
+                            text = "This removes \"${doc.title}\" from the app across your library. The original PDF file on your device storage will NOT be deleted.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (!hasDriveCopy) {
+                    Button(
+                        onClick = {
+                            viewModel.removeFromAppLocally(doc)
+                            removingFromAppDoc = null
+                        },
+                        modifier = Modifier.testTag("remove_app_local_button")
+                    ) {
+                        Text("Remove From App")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { removingFromAppDoc = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     deletingDoc?.let { doc ->
+        val hasLocalFile = !doc.localFilePath.isNullOrBlank()
+        val hasDriveCopy = !doc.driveFileId.isNullOrBlank()
         AlertDialog(
             onDismissRequest = { deletingDoc = null },
-            title = { Text("Delete PDF?") },
-            text = { Text("Remove \"${doc.title}\" and its synced annotations across your connected devices?") },
+            title = { Text("Delete \"${doc.title}\"?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (hasDriveCopy) {
+                        Text(
+                            text = "Choose whether to permanently delete this PDF only from this device, only from Google Drive (keeping local copies), or everywhere across all devices and Google Drive.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        if (hasLocalFile) {
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.deleteDocumentLocally(doc)
+                                    deletingDoc = null
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("delete_local_only_button")
+                            ) {
+                                Text("Delete From This Device")
+                            }
+                        }
+                        if (!doc.deleted) {
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.deleteDocumentFromDriveOnly(doc)
+                                    deletingDoc = null
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("delete_drive_only_button")
+                            ) {
+                                Text("Delete From Drive Only")
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                viewModel.deleteDocument(doc)
+                                deletingDoc = null
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("delete_everywhere_button")
+                        ) {
+                            Text("Delete Everywhere (Devices & Drive)")
+                        }
+                    } else {
+                        Text(
+                            text = "This permanently deletes \"${doc.title}\" from your device storage and removes it from the app.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    viewModel.deleteDocument(doc)
-                    deletingDoc = null
-                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                if (!hasDriveCopy) {
+                    Button(
+                        onClick = {
+                            viewModel.deleteDocumentLocally(doc)
+                            deletingDoc = null
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier.testTag("delete_local_only_button")
+                    ) {
+                        Text("Delete From Device")
+                    }
+                }
             },
             dismissButton = {
                 TextButton(onClick = { deletingDoc = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    deletingDeviceLocal?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deletingDeviceLocal = null },
+            title = { Text("Delete from device?") },
+            text = {
+                Text("Permanently delete \"${item.title}\" from your device storage?")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteDeviceLocalPdf(item)
+                    deletingDeviceLocal = null
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingDeviceLocal = null }) { Text("Cancel") }
             }
         )
     }
@@ -745,6 +1016,9 @@ private fun DocumentCard(
     doc: PdfDoc,
     annotationCount: Int,
     isDownloading: Boolean,
+    thumbnailsOnly: Boolean = false,
+    isRemovedOrHidden: Boolean = false,
+    onRestore: () -> Unit = {},
     onClick: () -> Unit,
     onUploadToDrive: () -> Unit,
     onToggleSyncPaused: () -> Unit,
@@ -752,14 +1026,34 @@ private fun DocumentCard(
     onRename: () -> Unit,
     onMove: () -> Unit,
     onShare: () -> Unit,
+    onInfo: () -> Unit,
+    onRemoveFromApp: () -> Unit,
     onDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    val thumbBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, doc.thumbnailPath) {
+    val thumbBitmap by produceState<android.graphics.Bitmap?>(
+        initialValue = null,
+        doc.thumbnailPath,
+        doc.thumbnailBase64
+    ) {
         value = withContext(Dispatchers.IO) {
-            val path = doc.thumbnailPath ?: return@withContext null
-            val f = File(path)
-            if (f.exists()) BitmapFactory.decodeFile(path) else null
+            val path = doc.thumbnailPath
+            if (!path.isNullOrBlank()) {
+                val f = File(path)
+                if (f.exists()) {
+                    val fileBmp = BitmapFactory.decodeFile(path)
+                    if (fileBmp != null) return@withContext fileBmp
+                }
+            }
+            val b64 = doc.thumbnailBase64
+            if (!b64.isNullOrBlank()) {
+                runCatching {
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }.getOrNull()
+            } else {
+                null
+            }
         }
     }
 
@@ -890,13 +1184,28 @@ private fun DocumentCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(2.dp))
-                    val pageTotal = doc.pageCount.coerceAtLeast(1)
-                    val cur = (doc.lastReadPage + 1).coerceIn(1, pageTotal)
-                    Text(
-                        text = "Page $cur / $pageTotal" + if (annotationCount > 0) " • $annotationCount notes" else "",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (thumbnailsOnly) {
+                        val sizeLabel = if (doc.fileSizeBytes > 0L) formatStorageBytes(doc.fileSizeBytes) else "PDF"
+                        Text(
+                            text = sizeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        val pageTotal = doc.pageCount.coerceAtLeast(1)
+                        val cur = (doc.lastReadPage + 1).coerceIn(1, pageTotal)
+                        val sizePart = if (doc.fileSizeBytes > 0L) " • ${formatStorageBytes(doc.fileSizeBytes)}" else ""
+                        val notesPart = if (annotationCount > 0) " • $annotationCount notes" else ""
+                        Text(
+                            text = "Page $cur / $pageTotal$sizePart$notesPart",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 Box {
                     IconButton(
@@ -906,73 +1215,229 @@ private fun DocumentCard(
                         Icon(Icons.Filled.MoreVert, "Document actions", modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                        DropdownMenuItem(
-                            text = { Text(if (doc.favorite) "Remove from Favorites" else "Add to Favorites") },
-                            leadingIcon = {
-                                Icon(
-                                    if (doc.favorite) Icons.Filled.Star else Icons.Filled.StarOutline,
-                                    null,
-                                    tint = if (doc.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                )
-                            },
-                            onClick = { menuExpanded = false; onToggleFavorite() },
-                            modifier = Modifier.testTag("doc_toggle_favorite_${doc.id}")
-                        )
-                        if (doc.driveFileId.isNullOrBlank() && !doc.localFilePath.isNullOrBlank()) {
+                        if (isRemovedOrHidden) {
                             DropdownMenuItem(
-                                text = { Text("Upload to Google Drive") },
-                                leadingIcon = { Icon(Icons.Filled.CloudUpload, null) },
-                                enabled = doc.downloadState != DownloadState.UPLOADING,
-                                onClick = { menuExpanded = false; onUploadToDrive() },
-                                modifier = Modifier.testTag("doc_upload_drive_${doc.id}")
+                                text = { Text("Restore to Library") },
+                                leadingIcon = { Icon(Icons.Filled.CloudDownload, null) },
+                                onClick = { menuExpanded = false; onRestore() },
+                                modifier = Modifier.testTag("doc_restore_${doc.id}")
                             )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(if (doc.syncPaused) "Resume Syncing" else "Pause Syncing") },
-                            leadingIcon = {
-                                Icon(
-                                    if (doc.syncPaused) Icons.Filled.PlayArrow else Icons.Filled.PauseCircleOutline,
-                                    null
+                            DropdownMenuItem(
+                                text = { Text("Info") },
+                                leadingIcon = { Icon(Icons.Filled.Info, null) },
+                                onClick = { menuExpanded = false; onInfo() },
+                                modifier = Modifier.testTag("doc_info_${doc.id}")
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                            DropdownMenuItem(
+                                text = { Text("Delete From Drive") },
+                                leadingIcon = { Icon(Icons.Filled.DeleteOutline, null) },
+                                onClick = { menuExpanded = false; onDelete() },
+                                modifier = Modifier.testTag("doc_delete_${doc.id}")
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text(if (doc.favorite) "Remove from Favorites" else "Add to Favorites") },
+                                leadingIcon = {
+                                    Icon(
+                                        if (doc.favorite) Icons.Filled.Star else Icons.Filled.StarOutline,
+                                        null,
+                                        tint = if (doc.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                },
+                                onClick = { menuExpanded = false; onToggleFavorite() },
+                                modifier = Modifier.testTag("doc_toggle_favorite_${doc.id}")
+                            )
+                            if (doc.driveFileId.isNullOrBlank() && !doc.localFilePath.isNullOrBlank()) {
+                                DropdownMenuItem(
+                                    text = { Text("Upload to Google Drive") },
+                                    leadingIcon = { Icon(Icons.Filled.CloudUpload, null) },
+                                    enabled = doc.downloadState != DownloadState.UPLOADING,
+                                    onClick = { menuExpanded = false; onUploadToDrive() },
+                                    modifier = Modifier.testTag("doc_upload_drive_${doc.id}")
                                 )
-                            },
-                            onClick = { menuExpanded = false; onToggleSyncPaused() },
-                            modifier = Modifier.testTag("doc_toggle_pause_${doc.id}")
+                            }
+                            DropdownMenuItem(
+                                text = { Text(if (doc.syncPaused) "Resume Syncing" else "Pause Syncing") },
+                                leadingIcon = {
+                                    Icon(
+                                        if (doc.syncPaused) Icons.Filled.PlayArrow else Icons.Filled.PauseCircleOutline,
+                                        null
+                                    )
+                                },
+                                onClick = { menuExpanded = false; onToggleSyncPaused() },
+                                modifier = Modifier.testTag("doc_toggle_pause_${doc.id}")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Rename") },
+                                leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                                onClick = { menuExpanded = false; onRename() }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Move to Folder") },
+                                leadingIcon = { Icon(Icons.Filled.DriveFileMove, null) },
+                                onClick = { menuExpanded = false; onMove() }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Share PDF") },
+                                leadingIcon = { Icon(Icons.Filled.Share, null) },
+                                onClick = { menuExpanded = false; onShare() }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Info") },
+                                leadingIcon = { Icon(Icons.Filled.Info, null) },
+                                onClick = { menuExpanded = false; onInfo() },
+                                modifier = Modifier.testTag("doc_info_${doc.id}")
+                            )
+                            val isOtherDeviceOnly = doc.localFilePath.isNullOrBlank() && doc.driveFileId.isNullOrBlank()
+                            if (!isOtherDeviceOnly) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                                DropdownMenuItem(
+                                    text = { Text("Remove PDF from app only") },
+                                    leadingIcon = { Icon(Icons.Filled.RemoveCircleOutline, null) },
+                                    onClick = { menuExpanded = false; onRemoveFromApp() },
+                                    modifier = Modifier.testTag("doc_remove_app_${doc.id}")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete") },
+                                    leadingIcon = { Icon(Icons.Filled.DeleteOutline, null) },
+                                    onClick = { menuExpanded = false; onDelete() },
+                                    modifier = Modifier.testTag("doc_delete_${doc.id}")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!thumbnailsOnly) {
+                Spacer(Modifier.height(6.dp))
+                val progress = ((doc.lastReadPage + 1).toFloat() / doc.pageCount.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surface
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceLocalPdfCard(
+    item: DeviceLocalPdf,
+    onLoadThumbnail: suspend () -> String?,
+    onClick: () -> Unit,
+    onUploadToDrive: () -> Unit,
+    onInfo: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val thumbBitmap by produceState<android.graphics.Bitmap?>(
+        initialValue = null,
+        item.uriString,
+        item.thumbnailPath
+    ) {
+        val path = onLoadThumbnail() ?: return@produceState
+        value = withContext(Dispatchers.IO) {
+            val f = File(path)
+            if (f.exists()) BitmapFactory.decodeFile(path) else null
+        }
+    }
+
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium)
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.75f)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap!!.asImageBitmap(),
+                        contentDescription = "Thumbnail of ${item.title}",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Filled.PictureAsPdf,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
+                        modifier = Modifier.size(44.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    val sizeText = if (item.fileSizeBytes > 0L) " • ${formatStorageBytes(item.fileSizeBytes)}" else ""
+                    Text(
+                        text = "${item.sourceLabel}$sizeText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(Icons.Filled.MoreVert, "Local file actions", modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Open PDF") },
+                            leadingIcon = { Icon(Icons.Filled.PictureAsPdf, null) },
+                            onClick = { menuExpanded = false; onClick() }
                         )
                         DropdownMenuItem(
-                            text = { Text("Rename") },
-                            leadingIcon = { Icon(Icons.Filled.Edit, null) },
-                            onClick = { menuExpanded = false; onRename() }
+                            text = { Text("Upload to Google Drive") },
+                            leadingIcon = { Icon(Icons.Filled.CloudUpload, null) },
+                            onClick = { menuExpanded = false; onUploadToDrive() }
                         )
                         DropdownMenuItem(
-                            text = { Text("Move to Folder") },
-                            leadingIcon = { Icon(Icons.Filled.DriveFileMove, null) },
-                            onClick = { menuExpanded = false; onMove() }
+                            text = { Text("Info") },
+                            leadingIcon = { Icon(Icons.Filled.Info, null) },
+                            onClick = { menuExpanded = false; onInfo() }
                         )
                         DropdownMenuItem(
-                            text = { Text("Share PDF") },
-                            leadingIcon = { Icon(Icons.Filled.Share, null) },
-                            onClick = { menuExpanded = false; onShare() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Delete") },
+                            text = { Text("Delete from Device") },
                             leadingIcon = { Icon(Icons.Filled.DeleteOutline, null) },
                             onClick = { menuExpanded = false; onDelete() }
                         )
                     }
                 }
             }
-
-            Spacer(Modifier.height(6.dp))
-            val progress = ((doc.lastReadPage + 1).toFloat() / doc.pageCount.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(3.dp)
-                    .clip(RoundedCornerShape(2.dp)),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.surface
-            )
         }
     }
 }
@@ -1047,4 +1512,196 @@ private fun MoveToFolderDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+}
+
+@Composable
+private fun DocumentInfoDialog(
+    doc: PdfDoc,
+    annotationCount: Int,
+    onDismiss: () -> Unit
+) {
+    val thumbBitmap by produceState<android.graphics.Bitmap?>(
+        initialValue = null,
+        doc.thumbnailPath,
+        doc.thumbnailBase64
+    ) {
+        value = withContext(Dispatchers.IO) {
+            val path = doc.thumbnailPath
+            if (!path.isNullOrBlank() && File(path).exists()) {
+                BitmapFactory.decodeFile(path)?.let { return@withContext it }
+            }
+            val b64 = doc.thumbnailBase64
+            if (!b64.isNullOrBlank()) {
+                runCatching {
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }.getOrNull()
+            } else {
+                null
+            }
+        }
+    }
+    val statusLabel = when {
+        doc.syncPaused -> "Sync paused"
+        doc.localFilePath.isNullOrBlank() && doc.driveFileId.isNullOrBlank() -> "Stored on another device"
+        doc.localFilePath.isNullOrBlank() && !doc.driveFileId.isNullOrBlank() -> "Cloud only (Google Drive)"
+        !doc.driveFileId.isNullOrBlank() -> "Synced (Device & Google Drive)"
+        else -> "Local only (not uploaded to Drive)"
+    }
+    val deviceLocation = when {
+        !doc.sourceLocation.isNullOrBlank() -> doc.sourceLocation
+        !doc.localFilePath.isNullOrBlank() -> doc.localFilePath
+        !doc.driveFileId.isNullOrBlank() -> "Not downloaded on this device"
+        else -> "Stored on another device"
+    }
+    val updatedLabel = remember(doc.updatedAtClientMs) {
+        if (doc.updatedAtClientMs > 0L) {
+            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                .format(Date(doc.updatedAtClientMs))
+        } else {
+            "Unknown"
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("PDF Info") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .testTag("doc_info_dialog"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(120.dp)
+                        .aspectRatio(0.75f)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (thumbBitmap != null) {
+                        Image(
+                            bitmap = thumbBitmap!!.asImageBitmap(),
+                            contentDescription = "Thumbnail of ${doc.title}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.PictureAsPdf,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
+                            modifier = Modifier.size(40.dp)
+                        )
+                    }
+                }
+                InfoRow(label = "Name", value = doc.title)
+                InfoRow(label = "File Size", value = if (doc.fileSizeBytes > 0L) formatStorageBytes(doc.fileSizeBytes) else "Unknown")
+                InfoRow(label = "Pages", value = "${doc.pageCount.coerceAtLeast(1)} (on page ${(doc.lastReadPage + 1).coerceIn(1, doc.pageCount.coerceAtLeast(1))})")
+                InfoRow(label = "Location", value = deviceLocation)
+                if (!doc.sourceLocation.isNullOrBlank() &&
+                    !doc.localFilePath.isNullOrBlank() &&
+                    doc.sourceLocation != doc.localFilePath
+                ) {
+                    InfoRow(label = "App Copy", value = doc.localFilePath)
+                }
+                InfoRow(label = "Status", value = statusLabel)
+                InfoRow(label = "Annotations", value = "$annotationCount")
+                InfoRow(label = "Last Updated", value = updatedLabel)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+private fun DeviceLocalInfoDialog(
+    item: DeviceLocalPdf,
+    location: String,
+    onDismiss: () -> Unit
+) {
+    val thumbBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, item.thumbnailPath) {
+        value = withContext(Dispatchers.IO) {
+            val path = item.thumbnailPath ?: return@withContext null
+            if (File(path).exists()) BitmapFactory.decodeFile(path) else null
+        }
+    }
+    val modifiedLabel = remember(item.modifiedMs) {
+        if (item.modifiedMs > 0L) {
+            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(item.modifiedMs))
+        } else {
+            "Unknown"
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("PDF Info") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(120.dp)
+                        .aspectRatio(0.75f)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (thumbBitmap != null) {
+                        Image(
+                            bitmap = thumbBitmap!!.asImageBitmap(),
+                            contentDescription = "Thumbnail of ${item.title}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.PictureAsPdf,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
+                            modifier = Modifier.size(40.dp)
+                        )
+                    }
+                }
+                InfoRow(label = "Name", value = item.title)
+                InfoRow(label = "File Size", value = if (item.fileSizeBytes > 0L) formatStorageBytes(item.fileSizeBytes) else "Unknown")
+                InfoRow(label = "Folder", value = item.sourceLabel)
+                InfoRow(label = "Location", value = location)
+                InfoRow(label = "Status", value = "Not opened in ScholarInk yet")
+                InfoRow(label = "Last Modified", value = modifiedLabel)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium
+        )
+    }
 }

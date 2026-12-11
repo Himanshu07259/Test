@@ -2,11 +2,20 @@ package com.example.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -16,8 +25,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -29,9 +40,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.AppContainer
+import com.example.ExternalPdfRequest
 import com.example.MainActivity
 import com.example.auth.authStateFlow
 import com.example.auth.signOut
+import com.example.data.sync.ImportPdfOutcome
 import com.example.model.ReadingPreferences
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.LibraryScreen
@@ -43,6 +56,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -55,7 +69,9 @@ fun ScholarInkApp(
     container: AppContainer,
     initialDocId: String? = null,
     isStandaloneWindow: Boolean = false,
-    onFinishStandaloneWindow: () -> Unit = {}
+    onFinishStandaloneWindow: () -> Unit = {},
+    externalPdfRequest: ExternalPdfRequest? = null,
+    onExternalPdfHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -129,11 +145,68 @@ fun ScholarInkApp(
                         }
                     }
                 }
+                var handledExternalToken by remember(uid) { mutableStateOf<Long?>(null) }
+                var isOpeningExternalPdf by remember(uid) { mutableStateOf(false) }
 
-                NavHost(
-                    navController = navController,
-                    startDestination = startRoute
-                ) {
+                LaunchedEffect(uid, externalPdfRequest?.token) {
+                    val req = externalPdfRequest ?: return@LaunchedEffect
+                    if (handledExternalToken == req.token) return@LaunchedEffect
+                    handledExternalToken = req.token
+                    onExternalPdfHandled()
+                    scope.launch {
+                        isOpeningExternalPdf = true
+                        try {
+                            val imported = container.pdfManager.importFromUri(req.uri)
+                            imported.onSuccess { meta ->
+                                val outcome = container.syncCoordinator.registerImportedPdf(
+                                    userId = uid,
+                                    title = meta.title,
+                                    contentHash = meta.contentHash,
+                                    fileSizeBytes = meta.fileSizeBytes,
+                                    pageCount = meta.pageCount,
+                                    localFile = meta.localFile,
+                                    thumbnailPath = meta.thumbnailPath,
+                                    folderId = null,
+                                    thumbnailBase64 = meta.thumbnailBase64,
+                                    markOpened = true,
+                                    sourceUri = meta.sourceUri,
+                                    sourceLocation = meta.sourceLocation
+                                )
+                                val doc = when (outcome) {
+                                    is ImportPdfOutcome.Imported -> outcome.document
+                                    is ImportPdfOutcome.Deduplicated -> outcome.existing
+                                    is ImportPdfOutcome.Error -> {
+                                        Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
+                                        null
+                                    }
+                                }
+                                if (doc != null) {
+                                    while (navController.currentDestination == null) {
+                                        kotlinx.coroutines.delay(16L)
+                                    }
+                                    val encoded = URLEncoder.encode(doc.id, "UTF-8")
+                                    navController.navigate("reader/$encoded") {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            }.onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    err.localizedMessage ?: "Could not open PDF",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        } finally {
+                            isOpeningExternalPdf = false
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = startRoute
+                    ) {
                     composable(ROUTE_LIBRARY) {
                         val libraryViewModel: LibraryViewModel = viewModel(
                             key = "library_$uid",
@@ -215,6 +288,33 @@ fun ScholarInkApp(
                         )
                     }
                 }
+                if (isOpeningExternalPdf) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.25f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            tonalElevation = 6.dp,
+                            shadowElevation = 6.dp
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
+                                Text(
+                                    text = "Opening PDF...",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             }
         }
     }

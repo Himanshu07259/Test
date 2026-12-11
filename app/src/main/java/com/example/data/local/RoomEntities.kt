@@ -44,6 +44,7 @@ data class DocumentEntity(
     val driveFileId: String?,
     val localFilePath: String?,
     val thumbnailPath: String?,
+    val thumbnailBase64: String? = null,
     val downloadState: String,
     val lastReadPage: Int,
     val lastZoomScale: Float,
@@ -54,7 +55,10 @@ data class DocumentEntity(
     val updatedByDeviceId: String,
     val deleted: Boolean,
     val syncPaused: Boolean = false,
-    val favorite: Boolean = false
+    val favorite: Boolean = false,
+    val hasOpened: Boolean = true,
+    val sourceUri: String? = null,
+    val sourceLocation: String? = null
 )
 
 @Entity(
@@ -148,6 +152,8 @@ object SyncEntityType {
 object SyncOperation {
     const val UPSERT = "UPSERT"
     const val UPSERT_PAUSE_STATE = "UPSERT_PAUSE_STATE"
+    const val REMOVE_FROM_APP = "REMOVE_FROM_APP"
+    const val DELETE_DRIVE_ONLY = "DELETE_DRIVE_ONLY"
     const val DELETE = "DELETE"
     const val UPLOAD_PDF = "UPLOAD_PDF"
 }
@@ -185,6 +191,7 @@ fun DocumentEntity.toDomain() = PdfDoc(
     driveFileId = driveFileId,
     localFilePath = localFilePath,
     thumbnailPath = thumbnailPath,
+    thumbnailBase64 = thumbnailBase64,
     downloadState = DownloadState.fromRaw(downloadState),
     lastReadPage = lastReadPage,
     lastZoomScale = lastZoomScale,
@@ -195,7 +202,10 @@ fun DocumentEntity.toDomain() = PdfDoc(
     updatedByDeviceId = updatedByDeviceId,
     deleted = deleted,
     syncPaused = syncPaused,
-    favorite = favorite
+    favorite = favorite,
+    hasOpened = hasOpened,
+    sourceUri = sourceUri,
+    sourceLocation = sourceLocation
 )
 
 fun PdfDoc.toEntity() = DocumentEntity(
@@ -209,6 +219,7 @@ fun PdfDoc.toEntity() = DocumentEntity(
     driveFileId = driveFileId,
     localFilePath = localFilePath,
     thumbnailPath = thumbnailPath,
+    thumbnailBase64 = thumbnailBase64,
     downloadState = downloadState.name,
     lastReadPage = lastReadPage,
     lastZoomScale = lastZoomScale,
@@ -219,7 +230,10 @@ fun PdfDoc.toEntity() = DocumentEntity(
     updatedByDeviceId = updatedByDeviceId,
     deleted = deleted,
     syncPaused = syncPaused,
-    favorite = favorite
+    favorite = favorite,
+    hasOpened = hasOpened,
+    sourceUri = sourceUri,
+    sourceLocation = sourceLocation
 )
 
 fun AnnotationEntity.toDomain() = PdfAnnotation(

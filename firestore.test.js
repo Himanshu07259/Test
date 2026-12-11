@@ -683,3 +683,55 @@ test("upsertPreservingCreatedAt pattern: update on missing device triggers permi
     })
   );
 });
+
+test("PDF document thumbnailBase64: compact thumbnails allowed on create/update while oversized rejected", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const created = pastDate(8000);
+  const docRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("documents")
+    .doc("doc_with_thumb");
+
+  await assertSucceeds(
+    docRef.set({
+      userId: ALICE_UID,
+      title: "Illustrated Physics",
+      contentHash: "0123456789abcdef0123456789abcdef",
+      fileSizeBytes: 204800,
+      pageCount: 25,
+      lastReadPage: 0,
+      lastZoomScale: 1.0,
+      scrollMode: "VERTICAL_CONTINUOUS",
+      rotationDegrees: 0,
+      version: 1,
+      updatedAtClientMs: 1000,
+      updatedByDeviceId: "tablet_1",
+      deleted: false,
+      thumbnailBase64: "AAAA",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  await assertSucceeds(
+    docRef.update({
+      thumbnailBase64: "BBBBCCCCDDDD",
+      version: 2,
+      updatedAtClientMs: 2000,
+      updatedByDeviceId: "tablet_1",
+      updatedAt: pastDate(500),
+    })
+  );
+
+  await assertFails(
+    docRef.update({
+      thumbnailBase64: "A".repeat(40001),
+      version: 3,
+      updatedAtClientMs: 3000,
+      updatedByDeviceId: "tablet_1",
+      updatedAt: pastDate(200),
+    })
+  );
+});
+

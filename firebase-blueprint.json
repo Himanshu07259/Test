@@ -39,6 +39,7 @@
         "deleted": { "type": "boolean", "description": "Soft-delete tombstone flag" },
         "syncPaused": { "type": "boolean", "description": "Cross-device per-document sync pause toggle" },
         "favorite": { "type": "boolean", "description": "User favorite flag for quick filtering" },
+        "thumbnailBase64": { "type": "string", "description": "Compact Base64 JPEG cover thumbnail for non-downloaded cloud PDFs" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp" }
       },

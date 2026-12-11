@@ -37,7 +37,10 @@ class GoogleDriveAppFolderProvider(
     private val onAuthInvalidated: () -> Unit = {}
 ) : CloudFileStorageProvider {
 
-    override val providerName: String = "Google Drive App Folder"
+    override val providerName: String = "Google Drive (ScholarInk)"
+
+    @Volatile
+    private var cachedFolderId: String? = null
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -49,6 +52,85 @@ class GoogleDriveAppFolderProvider(
         private const val FILES_URL = "https://www.googleapis.com/drive/v3/files"
         private const val UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
         private const val ABOUT_URL = "https://www.googleapis.com/drive/v3/about"
+        const val VISIBLE_FOLDER_NAME = "ScholarInk"
+        private const val FOLDER_MIME = "application/vnd.google-apps.folder"
+    }
+
+    private fun ensureVisibleFolderId(initialBearer: String): Pair<String, String> {
+        cachedFolderId?.let { return it to initialBearer }
+        var bearer = initialBearer
+        val query = "name = '$VISIBLE_FOLDER_NAME' and mimeType = '$FOLDER_MIME' and 'root' in parents and trashed = false"
+        val encodedQ = URLEncoder.encode(query, "UTF-8")
+        val searchUrl = "$FILES_URL?q=$encodedQ&spaces=drive&fields=files(id,name)&pageSize=1"
+
+        val searchReq = Request.Builder()
+            .url(searchUrl)
+            .addHeader("Authorization", bearer)
+            .get()
+            .build()
+        client.newCall(searchReq).execute().use { response ->
+            val bodyStr = response.body?.string()
+            if (!response.isSuccessful) {
+                throwMappedHttpError(response.code, bodyStr, "folder lookup")
+            }
+            val files = if (bodyStr.isNullOrBlank()) null else JSONObject(bodyStr).optJSONArray("files")
+            if (files != null && files.length() > 0) {
+                val id = files.getJSONObject(0).getString("id")
+                cachedFolderId = id
+                return id to bearer
+            }
+        }
+
+        val createJson = JSONObject().apply {
+            put("name", VISIBLE_FOLDER_NAME)
+            put("mimeType", FOLDER_MIME)
+        }
+        val createReq = Request.Builder()
+            .url("$FILES_URL?fields=id")
+            .addHeader("Authorization", bearer)
+            .post(createJson.toString().toRequestBody("application/json; charset=UTF-8".toMediaType()))
+            .build()
+        client.newCall(createReq).execute().use { response ->
+            val bodyStr = response.body?.string()
+            if (!response.isSuccessful) {
+                throwMappedHttpError(response.code, bodyStr, "folder create")
+            }
+            val id = JSONObject(bodyStr.orEmpty()).getString("id")
+            cachedFolderId = id
+            return id to bearer
+        }
+    }
+
+    private suspend fun querySingleFileId(rawQuery: String, space: String, contextLabel: String): String? {
+        var bearer = requireBearer()
+        val encodedQ = URLEncoder.encode(rawQuery, "UTF-8")
+        val url = "$FILES_URL?q=$encodedQ&spaces=$space&fields=files(id,name,size)&pageSize=1"
+
+        fun buildReq(authHeader: String) = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", authHeader)
+            .get()
+            .build()
+
+        var retriedAuth = false
+        while (true) {
+            client.newCall(buildReq(bearer)).execute().use { response ->
+                val bodyStr = response.body?.string()
+                if (response.code == 401 && !retriedAuth) {
+                    retriedAuth = true
+                    cachedFolderId = null
+                    bearer = refreshBearerAfter401()
+                } else if (!response.isSuccessful) {
+                    throwMappedHttpError(response.code, bodyStr, contextLabel)
+                } else {
+                    val files = if (bodyStr.isNullOrBlank()) null else JSONObject(bodyStr).optJSONArray("files")
+                    if (files != null && files.length() > 0) {
+                        return files.getJSONObject(0).getString("id")
+                    }
+                    return null
+                }
+            }
+        }
     }
 
     override suspend fun isAuthorized(): Boolean = !accessTokenProvider().isNullOrBlank()
@@ -105,37 +187,13 @@ class GoogleDriveAppFolderProvider(
 
     override suspend fun findPdfByHash(contentHash: String): Result<String?> = withContext(Dispatchers.IO) {
         try {
-            var bearer = requireBearer()
             val safeHash = contentHash.replace("'", "")
-            val rawQuery = "appProperties has { key='scholarink_hash' and value='$safeHash' } and 'appDataFolder' in parents and trashed = false"
-            val encodedQ = URLEncoder.encode(rawQuery, "UTF-8")
-            val url = "$FILES_URL?q=$encodedQ&spaces=appDataFolder&fields=files(id,name,size)"
+            val visibleQuery = "appProperties has { key='scholarink_hash' and value='$safeHash' } and trashed = false"
+            val inDrive = runCatching { querySingleFileId(visibleQuery, "drive", "search") }.getOrNull()
+            if (!inDrive.isNullOrBlank()) return@withContext Result.success(inDrive)
 
-            fun buildReq(authHeader: String) = Request.Builder()
-                .url(url)
-                .addHeader("Authorization", authHeader)
-                .get()
-                .build()
-
-            var retriedAuth = false
-            while (true) {
-                client.newCall(buildReq(bearer)).execute().use { response ->
-                    val bodyStr = response.body?.string()
-                    if (response.code == 401 && !retriedAuth) {
-                        retriedAuth = true
-                        bearer = refreshBearerAfter401()
-                    } else if (!response.isSuccessful) {
-                        throwMappedHttpError(response.code, bodyStr, "search")
-                    } else {
-                        val files = if (bodyStr.isNullOrBlank()) null else JSONObject(bodyStr).optJSONArray("files")
-                        if (files != null && files.length() > 0) {
-                            return@withContext Result.success(files.getJSONObject(0).getString("id"))
-                        }
-                        return@withContext Result.success(null)
-                    }
-                }
-            }
-            Result.success(null)
+            val legacyQuery = "appProperties has { key='scholarink_hash' and value='$safeHash' } and 'appDataFolder' in parents and trashed = false"
+            Result.success(querySingleFileId(legacyQuery, "appDataFolder", "search"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -145,37 +203,13 @@ class GoogleDriveAppFolderProvider(
 
     override suspend fun findPdfByName(remoteName: String): Result<String?> = withContext(Dispatchers.IO) {
         try {
-            var bearer = requireBearer()
             val safeName = remoteName.replace("\\", "\\\\").replace("'", "\\'")
-            val rawQuery = "name = '$safeName' and 'appDataFolder' in parents and trashed = false"
-            val encodedQ = URLEncoder.encode(rawQuery, "UTF-8")
-            val url = "$FILES_URL?q=$encodedQ&spaces=appDataFolder&fields=files(id,name,size)"
+            val visibleQuery = "name = '$safeName' and trashed = false"
+            val inDrive = runCatching { querySingleFileId(visibleQuery, "drive", "name search") }.getOrNull()
+            if (!inDrive.isNullOrBlank()) return@withContext Result.success(inDrive)
 
-            fun buildReq(authHeader: String) = Request.Builder()
-                .url(url)
-                .addHeader("Authorization", authHeader)
-                .get()
-                .build()
-
-            var retriedAuth = false
-            while (true) {
-                client.newCall(buildReq(bearer)).execute().use { response ->
-                    val bodyStr = response.body?.string()
-                    if (response.code == 401 && !retriedAuth) {
-                        retriedAuth = true
-                        bearer = refreshBearerAfter401()
-                    } else if (!response.isSuccessful) {
-                        throwMappedHttpError(response.code, bodyStr, "name search")
-                    } else {
-                        val files = if (bodyStr.isNullOrBlank()) null else JSONObject(bodyStr).optJSONArray("files")
-                        if (files != null && files.length() > 0) {
-                            return@withContext Result.success(files.getJSONObject(0).getString("id"))
-                        }
-                        return@withContext Result.success(null)
-                    }
-                }
-            }
-            Result.success(null)
+            val legacyQuery = "name = '$safeName' and 'appDataFolder' in parents and trashed = false"
+            Result.success(querySingleFileId(legacyQuery, "appDataFolder", "name search"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -240,15 +274,17 @@ class GoogleDriveAppFolderProvider(
             }
             var bearer = requireBearer()
 
-            // Deduplicate in Drive appDataFolder by contentHash before uploading new bytes
+            // Deduplicate in visible Drive folder (or legacy appDataFolder) before uploading new bytes
             var targetId = existingRemoteFileId ?: findPdfByHash(contentHash).getOrNull()
+            var parentFolderId: String? = if (targetId == null) ensureVisibleFolderId(bearer).first else null
 
-            fun buildUploadRequest(authHeader: String, patchFileId: String?): Request {
+            fun buildUploadRequest(authHeader: String, patchFileId: String?, parentId: String?): Request {
                 val multipartBody = buildMultipartUploadBody(
                     localFile = localFile,
                     remoteName = remoteName,
                     contentHash = contentHash,
-                    isPatch = patchFileId != null
+                    isPatch = patchFileId != null,
+                    parentFolderId = parentId ?: "appDataFolder"
                 )
 
                 return if (patchFileId != null) {
@@ -268,14 +304,23 @@ class GoogleDriveAppFolderProvider(
 
             var retriedAuth = false
             while (true) {
-                client.newCall(buildUploadRequest(bearer, targetId)).execute().use { response ->
+                client.newCall(buildUploadRequest(bearer, targetId, parentFolderId)).execute().use { response ->
                     val bodyStr = response.body?.string()
                     if (response.code == 401 && !retriedAuth) {
                         retriedAuth = true
+                        cachedFolderId = null
                         bearer = refreshBearerAfter401()
-                    } else if (response.code == 404 && targetId != null) {
-                        // Remote Drive file was removed; fall back cleanly to creating a new file
-                        targetId = null
+                        if (targetId == null) {
+                            parentFolderId = ensureVisibleFolderId(bearer).first
+                        }
+                    } else if (response.code == 404 && (targetId != null || parentFolderId != null)) {
+                        // Remote Drive file or cached folder was removed; recreate cleanly in My Drive/ScholarInk
+                        if (targetId != null) {
+                            targetId = null
+                        } else {
+                            cachedFolderId = null
+                        }
+                        parentFolderId = ensureVisibleFolderId(bearer).first
                     } else if (!response.isSuccessful) {
                         throwMappedHttpError(response.code, bodyStr, "upload")
                     } else {
@@ -377,7 +422,8 @@ class GoogleDriveAppFolderProvider(
         localFile: File,
         remoteName: String,
         contentHash: String,
-        isPatch: Boolean
+        isPatch: Boolean,
+        parentFolderId: String = "appDataFolder"
     ): MultipartBody {
         val metadataJson = JSONObject().apply {
             put("name", remoteName)
@@ -385,7 +431,7 @@ class GoogleDriveAppFolderProvider(
                 put("scholarink_hash", contentHash)
             })
             if (!isPatch) {
-                put("parents", JSONArray().put("appDataFolder"))
+                put("parents", JSONArray().put(parentFolderId))
             }
         }
         val metadataBody = metadataJson.toString().toRequestBody("application/json; charset=UTF-8".toMediaType())

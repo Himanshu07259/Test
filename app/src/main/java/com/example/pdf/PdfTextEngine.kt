@@ -1,18 +1,20 @@
 package com.example.pdf
 
+import android.util.LruCache
 import com.example.model.NormRect
 import com.example.model.PdfOutlineItem
 import com.example.model.PdfSearchResult
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageDestination
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 
 data class PdfGlyphBox(
@@ -106,22 +108,43 @@ data class PdfPageTextData(
     }
 }
 
-class PdfTextEngine(private val pdfFile: File) {
+class PdfTextEngine(
+    private val pdfFile: File,
+    private val cacheDir: File? = null
+) {
 
-    private val pageCache = ConcurrentHashMap<Int, PdfPageTextData>()
+    private val pageCache = LruCache<Int, PdfPageTextData>(12)
+
+    private fun getCachedPage(pageIndex: Int): PdfPageTextData? =
+        synchronized(pageCache) { pageCache.get(pageIndex) }
+
+    private fun putCachedPage(pageIndex: Int, data: PdfPageTextData) {
+        synchronized(pageCache) { pageCache.put(pageIndex, data) }
+    }
+
+    private fun openDocument(): PDDocument {
+        val memorySetting = MemoryUsageSetting.setupTempFileOnly().apply {
+            if (cacheDir != null && (cacheDir.exists() || cacheDir.mkdirs())) {
+                tempDir = cacheDir
+            }
+        }
+        return PDDocument.load(pdfFile, memorySetting)
+    }
 
     suspend fun getPageText(pageIndex: Int): PdfPageTextData = withContext(Dispatchers.IO) {
-        pageCache[pageIndex]?.let { return@withContext it }
+        getCachedPage(pageIndex)?.let { return@withContext it }
         try {
-            PDDocument.load(pdfFile).use { document ->
+            openDocument().use { document ->
                 if (pageIndex !in 0 until document.numberOfPages) {
                     return@withContext PdfPageTextData(pageIndex, "", emptyList(), emptyList())
                 }
                 val extracted = extractSinglePage(document, pageIndex)
-                pageCache[pageIndex] = extracted
+                putCachedPage(pageIndex, extracted)
                 extracted
             }
-        } catch (_: Exception) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
             PdfPageTextData(pageIndex, "", emptyList(), emptyList())
         }
     }
@@ -132,12 +155,12 @@ class PdfTextEngine(private val pdfFile: File) {
         val results = mutableListOf<PdfSearchResult>()
 
         try {
-            PDDocument.load(pdfFile).use { document ->
+            openDocument().use { document ->
                 val count = document.numberOfPages
                 for (pageIndex in 0 until count) {
                     coroutineContext.ensureActive()
-                    val pageData = pageCache[pageIndex] ?: extractSinglePage(document, pageIndex).also {
-                        pageCache[pageIndex] = it
+                    val pageData = getCachedPage(pageIndex) ?: extractSinglePage(document, pageIndex).also {
+                        putCachedPage(pageIndex, it)
                     }
                     val haystack = pageData.fullText
                     var searchFrom = 0
@@ -155,7 +178,9 @@ class PdfTextEngine(private val pdfFile: File) {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
         }
         results
     }
@@ -163,7 +188,7 @@ class PdfTextEngine(private val pdfFile: File) {
     suspend fun extractOutline(): List<PdfOutlineItem> = withContext(Dispatchers.IO) {
         val items = mutableListOf<PdfOutlineItem>()
         try {
-            PDDocument.load(pdfFile).use { document ->
+            openDocument().use { document ->
                 val outline = document.documentCatalog?.documentOutline ?: return@withContext emptyList()
                 fun walk(node: PDOutlineItem?, depth: Int) {
                     var current = node
@@ -189,7 +214,9 @@ class PdfTextEngine(private val pdfFile: File) {
                 }
                 walk(outline.firstChild, 0)
             }
-        } catch (_: Exception) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
         }
         items
     }

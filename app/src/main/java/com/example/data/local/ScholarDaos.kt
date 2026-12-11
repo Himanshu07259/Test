@@ -29,6 +29,9 @@ interface DocumentDao {
     @Query("SELECT * FROM documents WHERE userId = :userId AND deleted = 0 ORDER BY updatedAtClientMs DESC")
     fun observeDocuments(userId: String): Flow<List<DocumentEntity>>
 
+    @Query("SELECT * FROM documents WHERE userId = :userId AND driveFileId IS NOT NULL AND driveFileId != '' ORDER BY updatedAtClientMs DESC")
+    fun observeAllCloudBackedDocuments(userId: String): Flow<List<DocumentEntity>>
+
     @Query("SELECT * FROM documents WHERE id = :docId LIMIT 1")
     fun observeDocument(docId: String): Flow<DocumentEntity?>
 

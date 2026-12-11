@@ -36,6 +36,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.StickyNote2
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.Icon
@@ -65,7 +67,8 @@ import com.example.ui.theme.DefaultAnnotationSwatches
 @Composable
 fun AnnotationDock(
     activeTool: AnnotationTool,
-    isZoomLocked: Boolean,
+    isMoveLocked: Boolean,
+    isWhiteboardOpen: Boolean = false,
     penColorArgb: Long,
     penWidthNorm: Float,
     highlighterColorArgb: Long,
@@ -75,7 +78,8 @@ fun AnnotationDock(
     canUndo: Boolean,
     canRedo: Boolean,
     onSelectTool: (AnnotationTool) -> Unit,
-    onToggleZoomLock: () -> Unit,
+    onToggleMoveLock: () -> Unit,
+    onToggleWhiteboard: () -> Unit = {},
     onPenColorChange: (Long) -> Unit,
     onPenWidthChange: (Float) -> Unit,
     onHighlighterColorChange: (Long) -> Unit,
@@ -111,6 +115,7 @@ fun AnnotationDock(
                 modifier = Modifier
                     .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium)
                     .padding(horizontal = 4.dp)
+                    .testTag("tool_options_panel")
             ) {
                 Column(
                     modifier = Modifier
@@ -127,9 +132,17 @@ fun AnnotationDock(
                         )
                     } else {
                         val isHigh = activeTool == AnnotationTool.FREEHAND_HIGHLIGHT
+                        val isShape = activeTool == AnnotationTool.SHAPE_LINE ||
+                            activeTool == AnnotationTool.SHAPE_ARROW ||
+                            activeTool == AnnotationTool.SHAPE_RECT ||
+                            activeTool == AnnotationTool.SHAPE_CIRCLE
                         val selectedColor = if (isHigh) highlighterColorArgb else penColorArgb
                         Text(
-                            text = if (isHigh) "Highlighter Colour & Opacity" else "Ink Colour & Thickness",
+                            text = when {
+                                isHigh -> "Highlighter Colour & Opacity"
+                                isShape -> "Shape Colour & Thickness"
+                                else -> "Ink Colour & Thickness"
+                            },
                             style = MaterialTheme.typography.labelLarge
                         )
                         Row(
@@ -204,13 +217,6 @@ fun AnnotationDock(
                     }
                 )
                 ToolButton(
-                    icon = if (isZoomLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
-                    label = if (isZoomLocked) "Unlock Zoom" else "Lock Zoom",
-                    selected = isZoomLocked,
-                    tag = "tool_zoom_lock",
-                    onClick = onToggleZoomLock
-                )
-                ToolButton(
                     icon = Icons.Filled.Draw,
                     label = "Pen",
                     selected = activeTool == AnnotationTool.FREEHAND_PEN,
@@ -245,28 +251,40 @@ fun AnnotationDock(
                     label = "Line",
                     selected = activeTool == AnnotationTool.SHAPE_LINE,
                     tag = "tool_line",
-                    onClick = { onSelectTool(AnnotationTool.SHAPE_LINE) }
+                    onClick = {
+                        showToolOptions = if (activeTool == AnnotationTool.SHAPE_LINE) !showToolOptions else true
+                        onSelectTool(AnnotationTool.SHAPE_LINE)
+                    }
                 )
                 ToolButton(
                     icon = Icons.Filled.ArrowOutward,
                     label = "Arrow",
                     selected = activeTool == AnnotationTool.SHAPE_ARROW,
                     tag = "tool_arrow",
-                    onClick = { onSelectTool(AnnotationTool.SHAPE_ARROW) }
+                    onClick = {
+                        showToolOptions = if (activeTool == AnnotationTool.SHAPE_ARROW) !showToolOptions else true
+                        onSelectTool(AnnotationTool.SHAPE_ARROW)
+                    }
                 )
                 ToolButton(
                     icon = Icons.Filled.CropSquare,
                     label = "Box",
                     selected = activeTool == AnnotationTool.SHAPE_RECT,
                     tag = "tool_rect",
-                    onClick = { onSelectTool(AnnotationTool.SHAPE_RECT) }
+                    onClick = {
+                        showToolOptions = if (activeTool == AnnotationTool.SHAPE_RECT) !showToolOptions else true
+                        onSelectTool(AnnotationTool.SHAPE_RECT)
+                    }
                 )
                 ToolButton(
                     icon = Icons.Filled.Circle,
                     label = "Circle",
                     selected = activeTool == AnnotationTool.SHAPE_CIRCLE,
                     tag = "tool_circle",
-                    onClick = { onSelectTool(AnnotationTool.SHAPE_CIRCLE) }
+                    onClick = {
+                        showToolOptions = if (activeTool == AnnotationTool.SHAPE_CIRCLE) !showToolOptions else true
+                        onSelectTool(AnnotationTool.SHAPE_CIRCLE)
+                    }
                 )
                 ToolButton(
                     icon = Icons.Filled.StickyNote2,
@@ -281,6 +299,13 @@ fun AnnotationDock(
                     selected = activeTool == AnnotationTool.TEXT_NOTE,
                     tag = "tool_text_note",
                     onClick = { onSelectTool(AnnotationTool.TEXT_NOTE) }
+                )
+                ToolButton(
+                    icon = Icons.Filled.PictureInPictureAlt,
+                    label = "Board",
+                    selected = isWhiteboardOpen,
+                    tag = "tool_whiteboard",
+                    onClick = onToggleWhiteboard
                 )
                 ToolButton(
                     icon = Icons.Filled.OpenWith,
@@ -306,6 +331,16 @@ fun AnnotationDock(
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Redo, "Redo")
                 }
+
+                VerticalDivider(modifier = Modifier.padding(horizontal = 4.dp).size(width = 1.dp, height = 24.dp))
+
+                ToolButton(
+                    icon = if (isMoveLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
+                    label = if (isMoveLocked) "Unlock Move" else "Lock Move",
+                    selected = isMoveLocked,
+                    tag = "tool_move_lock",
+                    onClick = onToggleMoveLock
+                )
             }
         }
     }
@@ -344,6 +379,7 @@ fun TextSelectionContextualBar(
     onUnderline: () -> Unit,
     onStrikethrough: () -> Unit,
     onCopy: () -> Unit,
+    onWebSearch: () -> Unit,
     onAddStickyNote: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -382,6 +418,14 @@ fun TextSelectionContextualBar(
             }
             IconButton(onClick = onCopy, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.Filled.ContentCopy, "Copy selected text")
+            }
+            IconButton(
+                onClick = onWebSearch,
+                modifier = Modifier
+                    .size(40.dp)
+                    .testTag("selection_web_search_button")
+            ) {
+                Icon(Icons.Filled.Search, "Search on Google")
             }
             IconButton(onClick = onAddStickyNote, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.Filled.StickyNote2, "Add note to selection")

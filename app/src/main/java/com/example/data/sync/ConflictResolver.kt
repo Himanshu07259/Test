@@ -61,6 +61,8 @@ object ConflictResolver {
             return remote.copy(
                 localFilePath = null,
                 thumbnailPath = null,
+                sourceUri = null,
+                sourceLocation = null,
                 downloadState = if (!remote.driveFileId.isNullOrBlank()) DownloadState.CLOUD_ONLY else DownloadState.LOCAL_ONLY
             )
         }
@@ -68,12 +70,20 @@ object ConflictResolver {
         // Always preserve local binary file/thumbnail state on this device!
         val mergedLocalPath = local.localFilePath
         val mergedThumbPath = local.thumbnailPath
-        val mergedDriveId = remote.driveFileId ?: local.driveFileId
+        val localIsNewerPending = hasPendingLocalEdit &&
+            (local.version > remote.version || (local.version == remote.version && local.updatedAtClientMs >= remote.updatedAtClientMs))
+        val remoteIsNewer = remote.version > local.version ||
+            (remote.version == local.version && remote.updatedAtClientMs >= local.updatedAtClientMs)
+        val mergedDriveId = when {
+            localIsNewerPending && local.driveFileId.isNullOrBlank() -> null
+            remoteIsNewer && remote.driveFileId.isNullOrBlank() -> null
+            else -> remote.driveFileId ?: local.driveFileId
+        }
         val mergedDownloadState = when {
             !mergedLocalPath.isNullOrBlank() && !mergedDriveId.isNullOrBlank() -> DownloadState.UPLOADED
-            !mergedLocalPath.isNullOrBlank() -> local.downloadState
+            !mergedLocalPath.isNullOrBlank() -> DownloadState.LOCAL_ONLY
             !mergedDriveId.isNullOrBlank() -> DownloadState.CLOUD_ONLY
-            else -> local.downloadState
+            else -> DownloadState.LOCAL_ONLY
         }
 
         val winner = if (hasPendingLocalEdit) {
@@ -93,12 +103,20 @@ object ConflictResolver {
             winner.lastReadPage
         }
 
+        val mergedThumbBase64 = winner.thumbnailBase64?.takeIf { it.isNotBlank() }
+            ?: remote.thumbnailBase64?.takeIf { it.isNotBlank() }
+            ?: local.thumbnailBase64?.takeIf { it.isNotBlank() }
+
         return winner.copy(
             driveFileId = mergedDriveId,
             localFilePath = mergedLocalPath,
             thumbnailPath = mergedThumbPath,
+            thumbnailBase64 = mergedThumbBase64,
             downloadState = mergedDownloadState,
-            lastReadPage = resolvedPage
+            lastReadPage = resolvedPage,
+            hasOpened = local.hasOpened || !mergedDriveId.isNullOrBlank(),
+            sourceUri = local.sourceUri,
+            sourceLocation = local.sourceLocation
         )
     }
 
