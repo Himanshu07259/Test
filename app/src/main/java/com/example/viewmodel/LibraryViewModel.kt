@@ -16,6 +16,8 @@ import com.example.model.SyncStatusUi
 import com.example.pdf.DeviceLocalPdf
 import com.example.pdf.PdfDocumentManager
 import com.example.pdf.SourceDeleteResult
+import com.example.ui.theme.ScholarAppTheme
+import com.example.ui.theme.ThemeAppearanceMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -25,6 +27,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -47,11 +50,23 @@ enum class LibraryFilterOption(val label: String) {
     ANNOTATED("Annotated")
 }
 
+data class FolderStats(
+    val directFileCount: Int = 0,
+    val totalFileCount: Int = 0,
+    val directSubfolderCount: Int = 0,
+    val totalSubfolderCount: Int = 0,
+    val totalSizeBytes: Long = 0L,
+    val offlineReadyCount: Int = 0,
+    val cloudSyncedCount: Int = 0,
+    val totalAnnotationCount: Int = 0
+)
+
 data class LibraryUiState(
     val currentFolderId: String? = null,
     val breadcrumbs: List<Folder> = emptyList(),
     val childFolders: List<Folder> = emptyList(),
     val allFolders: List<Folder> = emptyList(),
+    val folderStats: Map<String, FolderStats> = emptyMap(),
     val documents: List<PdfDoc> = emptyList(),
     val deviceLocalPdfs: List<DeviceLocalPdf> = emptyList(),
     val linkedLocalFolders: List<Pair<String, String>> = emptyList(),
@@ -64,6 +79,8 @@ data class LibraryUiState(
     val filterOption: LibraryFilterOption = LibraryFilterOption.ALL,
     val syncStatus: SyncStatusUi = SyncStatusUi(),
     val preferences: ReadingPreferences = ReadingPreferences(""),
+    val appTheme: ScholarAppTheme = ScholarAppTheme.RETRO_AMBER_SLATE,
+    val themeAppearance: ThemeAppearanceMode = ThemeAppearanceMode.AUTO,
     val syncViewingSettings: Boolean = false,
     val connectedDevices: List<ConnectedDevice> = emptyList(),
     val isImporting: Boolean = false,
@@ -91,6 +108,7 @@ class LibraryViewModel(
     private val linkedLocalFolders = MutableStateFlow(pdfManager.getLinkedLocalFolders())
     private val isScanningLocalFiles = MutableStateFlow(false)
     private var localScanJob: Job? = null
+    private var localScanSeq: Long = 0L
 
     private val _events = MutableSharedFlow<String>()
     val events: SharedFlow<String> = _events.asSharedFlow()
@@ -114,7 +132,9 @@ class LibraryViewModel(
         val pdfs: List<DeviceLocalPdf>,
         val folders: List<Pair<String, String>>,
         val scanning: Boolean,
-        val syncViewing: Boolean
+        val syncViewing: Boolean,
+        val appTheme: ScholarAppTheme,
+        val themeAppearance: ThemeAppearanceMode
     )
 
     private val filterTupleFlow = combine(
@@ -129,13 +149,26 @@ class LibraryViewModel(
         tuple.copy(openingId = openId)
     }
 
+    private val themeConfigFlow = combine(
+        pdfManager.appTheme,
+        pdfManager.themeAppearance
+    ) { theme, appearance -> theme to appearance }
+
     private val localScanSnapshotFlow = combine(
         deviceLocalPdfs,
         linkedLocalFolders,
         isScanningLocalFiles,
-        syncCoordinator.observeSyncViewingSettings(userId)
-    ) { pdfs, folders, scanning, syncViewing ->
-        LocalScanSnapshot(pdfs, folders, scanning, syncViewing)
+        syncCoordinator.observeSyncViewingSettings(userId),
+        themeConfigFlow
+    ) { pdfs, folders, scanning, syncViewing, themeCfg ->
+        LocalScanSnapshot(
+            pdfs = pdfs,
+            folders = folders,
+            scanning = scanning,
+            syncViewing = syncViewing,
+            appTheme = themeCfg.first,
+            themeAppearance = themeCfg.second
+        )
     }
 
     init {
@@ -179,6 +212,7 @@ class LibraryViewModel(
         val locallyHiddenDocIds = cloudMeta.second
 
         val folderMap = allFolders.associateBy { it.id }
+        val folderStats = computeFolderStats(allFolders, allDocs, counts)
         val breadcrumbs = buildBreadcrumbs(filters.folderId, folderMap)
         val trimmedQ = filters.query.trim()
 
@@ -254,10 +288,10 @@ class LibraryViewModel(
                 .filter { item ->
                     val matchesImportedBySize = item.fileSizeBytes > 0L &&
                         (item.title.lowercase() to item.fileSizeBytes) in existingLocalKeys
-                    val notAlreadyImported = !matchesImportedBySize &&
-                        item.uriString !in existingLocalUris
+                    val keepInLocalFiles = item.fromLinkedFolder ||
+                        (!matchesImportedBySize && item.uriString !in existingLocalUris)
                     val matchesSearch = trimmedQ.isBlank() || item.title.contains(trimmedQ, ignoreCase = true)
-                    notAlreadyImported && matchesSearch
+                    keepInLocalFiles && matchesSearch
                 }
                 .let { list ->
                     when (filters.sort) {
@@ -274,6 +308,7 @@ class LibraryViewModel(
             breadcrumbs = breadcrumbs,
             childFolders = childFolders,
             allFolders = allFolders,
+            folderStats = folderStats,
             documents = visibleDocs,
             deviceLocalPdfs = visibleDevicePdfs,
             linkedLocalFolders = localSnapshot.folders,
@@ -286,6 +321,8 @@ class LibraryViewModel(
             filterOption = filters.filter,
             syncStatus = syncStatus,
             preferences = prefs,
+            appTheme = localSnapshot.appTheme,
+            themeAppearance = localSnapshot.themeAppearance,
             syncViewingSettings = localSnapshot.syncViewing,
             connectedDevices = devices,
             isImporting = filters.importing,
@@ -313,6 +350,63 @@ class LibraryViewModel(
             cursor = folder.parentFolderId
         }
         return chain.reversed()
+    }
+
+    private fun computeFolderStats(
+        allFolders: List<Folder>,
+        allDocs: List<PdfDoc>,
+        annotationCounts: Map<String, Int>
+    ): Map<String, FolderStats> {
+        if (allFolders.isEmpty()) return emptyMap()
+        val countableDocs = allDocs.filter { !it.isRemoteUnuploaded() && !it.isUnopenedLocalOnly() }
+        val docsByFolder = countableDocs.groupBy { it.folderId }
+        val childrenByParent = allFolders.groupBy { it.parentFolderId }
+        val memo = HashMap<String, FolderStats>(allFolders.size)
+
+        fun compute(folderId: String, visiting: MutableSet<String>): FolderStats {
+            memo[folderId]?.let { return it }
+            if (!visiting.add(folderId)) return FolderStats()
+
+            val directDocs = docsByFolder[folderId].orEmpty()
+            val directChildren = childrenByParent[folderId].orEmpty()
+
+            var totalFiles = directDocs.size
+            var totalSubfolders = directChildren.size
+            var totalSize = directDocs.sumOf { it.fileSizeBytes.coerceAtLeast(0L) }
+            var offlineCount = directDocs.count { !it.localFilePath.isNullOrBlank() }
+            var cloudCount = directDocs.count { !it.driveFileId.isNullOrBlank() }
+            var totalAnns = directDocs.sumOf { annotationCounts[it.id] ?: 0 }
+
+            for (child in directChildren) {
+                val cs = compute(child.id, visiting)
+                totalFiles += cs.totalFileCount
+                totalSubfolders += cs.totalSubfolderCount
+                totalSize += cs.totalSizeBytes
+                offlineCount += cs.offlineReadyCount
+                cloudCount += cs.cloudSyncedCount
+                totalAnns += cs.totalAnnotationCount
+            }
+
+            visiting.remove(folderId)
+            val stats = FolderStats(
+                directFileCount = directDocs.size,
+                totalFileCount = totalFiles,
+                directSubfolderCount = directChildren.size,
+                totalSubfolderCount = totalSubfolders,
+                totalSizeBytes = totalSize,
+                offlineReadyCount = offlineCount,
+                cloudSyncedCount = cloudCount,
+                totalAnnotationCount = totalAnns
+            )
+            memo[folderId] = stats
+            return stats
+        }
+
+        val visiting = mutableSetOf<String>()
+        for (folder in allFolders) {
+            compute(folder.id, visiting)
+        }
+        return memo
     }
 
     fun openFolder(folderId: String?) {
@@ -343,9 +437,10 @@ class LibraryViewModel(
 
     fun refreshDeviceLocalPdfs() {
         localScanJob?.cancel()
+        val token = ++localScanSeq
+        isScanningLocalFiles.value = true
+        linkedLocalFolders.value = pdfManager.getLinkedLocalFolders()
         localScanJob = viewModelScope.launch {
-            isScanningLocalFiles.value = true
-            linkedLocalFolders.value = pdfManager.getLinkedLocalFolders()
             try {
                 deviceLocalPdfs.value = pdfManager.scanDeviceLocalPdfs()
             } catch (ce: CancellationException) {
@@ -353,7 +448,7 @@ class LibraryViewModel(
             } catch (_: Throwable) {
                 // Keep previously scanned results if a transient provider failure occurs
             } finally {
-                if (localScanJob === coroutineContext[Job]) {
+                if (localScanSeq == token) {
                     isScanningLocalFiles.value = false
                 }
             }
@@ -379,6 +474,19 @@ class LibraryViewModel(
         refreshDeviceLocalPdfs()
     }
 
+    fun setAppTheme(theme: ScholarAppTheme) {
+        pdfManager.setAppTheme(theme)
+    }
+
+    fun setThemeAppearance(mode: ThemeAppearanceMode) {
+        pdfManager.setThemeAppearance(mode)
+        when (mode) {
+            ThemeAppearanceMode.LIGHT -> updatePreferences { it.copy(darkStudyTheme = false) }
+            ThemeAppearanceMode.DARK -> updatePreferences { it.copy(darkStudyTheme = true) }
+            ThemeAppearanceMode.AUTO -> updatePreferences { it.copy(darkStudyTheme = false) }
+        }
+    }
+
     fun setSyncViewingSettings(enabled: Boolean) {
         syncCoordinator.setSyncViewingSettings(userId, enabled)
         viewModelScope.launch {
@@ -390,46 +498,105 @@ class LibraryViewModel(
     }
 
     fun importPdf(uri: Uri) {
+        importPdfs(listOf(uri))
+    }
+
+    fun importPdfs(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         viewModelScope.launch {
             isImporting.value = true
-            val imported = pdfManager.importFromUri(uri)
-            imported.fold(
-                onSuccess = { meta ->
-                    when (val outcome = syncCoordinator.registerImportedPdf(
-                        userId = userId,
-                        title = meta.title,
-                        contentHash = meta.contentHash,
-                        fileSizeBytes = meta.fileSizeBytes,
-                        pageCount = meta.pageCount,
-                        localFile = meta.localFile,
-                        thumbnailPath = meta.thumbnailPath,
-                        folderId = currentFolderId.value,
-                        thumbnailBase64 = meta.thumbnailBase64,
-                        markOpened = true,
-                        sourceUri = meta.sourceUri,
-                        sourceLocation = meta.sourceLocation
-                    )) {
-                        is ImportPdfOutcome.Imported -> {
-                            refreshDeviceLocalPdfs()
-                            _events.emit("Imported \"${outcome.document.title}\" (stored locally)")
+            val importedTitles = mutableListOf<String>()
+            val dedupTitles = mutableListOf<String>()
+            var failedCount = 0
+            var lastErrorMsg: String? = null
+            try {
+                for (uri in uris) {
+                    val imported = pdfManager.importFromUri(uri)
+                    imported.fold(
+                        onSuccess = { meta ->
+                            when (val outcome = syncCoordinator.registerImportedPdf(
+                                userId = userId,
+                                title = meta.title,
+                                contentHash = meta.contentHash,
+                                fileSizeBytes = meta.fileSizeBytes,
+                                pageCount = meta.pageCount,
+                                localFile = meta.localFile,
+                                thumbnailPath = meta.thumbnailPath,
+                                folderId = currentFolderId.value,
+                                thumbnailBase64 = meta.thumbnailBase64,
+                                markOpened = true,
+                                sourceUri = meta.sourceUri,
+                                sourceLocation = meta.sourceLocation
+                            )) {
+                                is ImportPdfOutcome.Imported -> importedTitles += outcome.document.title
+                                is ImportPdfOutcome.Deduplicated -> dedupTitles += outcome.existing.title
+                                is ImportPdfOutcome.Error -> {
+                                    failedCount++
+                                    lastErrorMsg = outcome.message
+                                }
+                            }
+                        },
+                        onFailure = { err ->
+                            failedCount++
+                            lastErrorMsg = err.localizedMessage ?: "Failed to import PDF"
                         }
-                        is ImportPdfOutcome.Deduplicated -> {
-                            refreshDeviceLocalPdfs()
-                            _events.emit("Linked existing synced PDF \"${outcome.existing.title}\"")
-                        }
-                        is ImportPdfOutcome.Error -> _events.emit(outcome.message)
-                    }
-                },
-                onFailure = { err ->
-                    _events.emit(err.localizedMessage ?: "Failed to import PDF")
+                    )
                 }
-            )
-            isImporting.value = false
+            } finally {
+                isImporting.value = false
+            }
+
+            if (importedTitles.isNotEmpty() || dedupTitles.isNotEmpty()) {
+                refreshDeviceLocalPdfs()
+            }
+
+            val message = when {
+                uris.size == 1 && importedTitles.size == 1 ->
+                    "Imported \"${importedTitles.first()}\" (stored locally)"
+                uris.size == 1 && dedupTitles.size == 1 ->
+                    "Linked existing synced PDF \"${dedupTitles.first()}\""
+                uris.size == 1 ->
+                    lastErrorMsg ?: "Failed to import PDF"
+                else -> buildString {
+                    val parts = mutableListOf<String>()
+                    if (importedTitles.isNotEmpty()) {
+                        parts += "Imported ${importedTitles.size} PDF${if (importedTitles.size == 1) "" else "s"}"
+                    }
+                    if (dedupTitles.isNotEmpty()) {
+                        parts += "${dedupTitles.size} already in library"
+                    }
+                    if (failedCount > 0) {
+                        parts += "$failedCount failed"
+                    }
+                    append(parts.joinToString(" • ").ifBlank { lastErrorMsg ?: "Failed to import PDFs" })
+                }
+            }
+            _events.emit(message)
+        }
+    }
+
+    private suspend fun findExistingImportedMatch(item: DeviceLocalPdf): PdfDoc? {
+        val docs = syncCoordinator.observeDocuments(userId).first()
+        return docs.firstOrNull { doc ->
+            !doc.localFilePath.isNullOrBlank() &&
+                java.io.File(doc.localFilePath).exists() &&
+                (
+                    doc.sourceUri == item.uriString ||
+                        (item.fileSizeBytes > 0L &&
+                            doc.fileSizeBytes == item.fileSizeBytes &&
+                            doc.title.equals(item.title, ignoreCase = true))
+                    )
         }
     }
 
     fun openDeviceLocalPdf(item: DeviceLocalPdf, onReadyToOpen: (String) -> Unit) {
         viewModelScope.launch {
+            val existingMatch = findExistingImportedMatch(item)
+            if (existingMatch != null) {
+                syncCoordinator.markDocumentOpened(existingMatch.id)
+                onReadyToOpen(existingMatch.id)
+                return@launch
+            }
             isImporting.value = true
             val imported = pdfManager.importFromUri(Uri.parse(item.uriString))
             imported.fold(
@@ -471,6 +638,11 @@ class LibraryViewModel(
 
     fun uploadDeviceLocalPdfToDrive(item: DeviceLocalPdf) {
         viewModelScope.launch {
+            val existingMatch = findExistingImportedMatch(item)
+            if (existingMatch != null) {
+                uploadDocumentToDrive(existingMatch)
+                return@launch
+            }
             isImporting.value = true
             val imported = pdfManager.importFromUri(Uri.parse(item.uriString))
             imported.fold(

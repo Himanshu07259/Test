@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -19,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -28,7 +30,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -50,6 +54,7 @@ import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.ReaderScreen
 import com.example.ui.theme.ScholarInkTheme
+import com.example.ui.theme.resolveDarkTheme
 import com.example.viewmodel.LibraryViewModel
 import com.example.viewmodel.ReaderViewModel
 import com.google.firebase.Firebase
@@ -92,9 +97,13 @@ fun ScholarInkApp(
 
     val uid = authUser?.uid
     val systemDark = isSystemInDarkTheme()
+    val appTheme by container.pdfManager.appTheme.collectAsStateWithLifecycle()
+    val themeAppearance by container.pdfManager.themeAppearance.collectAsStateWithLifecycle()
+    val view = LocalView.current
 
     if (!authResolved) {
-        ScholarInkTheme(darkTheme = systemDark) {
+        val preAuthDark = resolveDarkTheme(themeAppearance, false, systemDark)
+        ScholarInkTheme(appTheme = appTheme, darkTheme = preAuthDark) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -102,7 +111,17 @@ fun ScholarInkApp(
             )
         }
     } else if (uid == null) {
-        ScholarInkTheme(darkTheme = systemDark) {
+        val signedOutDark = resolveDarkTheme(themeAppearance, false, systemDark)
+        if (!view.isInEditMode) {
+            SideEffect {
+                (context as? Activity)?.window?.let { window ->
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    controller.isAppearanceLightStatusBars = false
+                    controller.isAppearanceLightNavigationBars = false
+                }
+            }
+        }
+        ScholarInkTheme(appTheme = appTheme, darkTheme = signedOutDark) {
             AuthScreen(
                 authScope = scope,
                 onAuthSuccess = {
@@ -126,7 +145,18 @@ fun ScholarInkApp(
                 }
             }
 
-            ScholarInkTheme(darkTheme = prefs.darkStudyTheme || systemDark) {
+            val useDark = resolveDarkTheme(themeAppearance, prefs.darkStudyTheme, systemDark)
+            if (!view.isInEditMode) {
+                SideEffect {
+                    (context as? Activity)?.window?.let { window ->
+                        val controller = WindowCompat.getInsetsController(window, view)
+                        controller.isAppearanceLightStatusBars = !useDark
+                        controller.isAppearanceLightNavigationBars = !useDark
+                    }
+                }
+            }
+
+            ScholarInkTheme(appTheme = appTheme, darkTheme = useDark) {
                 val navController = rememberNavController()
                 val startRoute = remember(initialDocId) {
                     if (!initialDocId.isNullOrBlank()) {

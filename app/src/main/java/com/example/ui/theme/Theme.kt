@@ -10,7 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-private val WarmPaperLightScheme = lightColorScheme(
+internal val WarmPaperLightScheme = lightColorScheme(
     primary = AmberPrimary,
     onPrimary = Color.White,
     primaryContainer = AmberContainer,
@@ -35,7 +35,7 @@ private val WarmPaperLightScheme = lightColorScheme(
     onErrorContainer = Color(0xFF7F1D1D)
 )
 
-private val WarmCharcoalDarkScheme = darkColorScheme(
+internal val WarmCharcoalDarkScheme = darkColorScheme(
     primary = AmberDarkPrimary,
     onPrimary = CharcoalBg,
     primaryContainer = AmberDarkContainer,
@@ -68,10 +68,11 @@ val ScholarInkShapes = Shapes(
 
 @Composable
 fun ScholarInkTheme(
+    appTheme: ScholarAppTheme = ScholarAppTheme.RETRO_AMBER_SLATE,
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) WarmCharcoalDarkScheme else WarmPaperLightScheme
+    val colorScheme = appTheme.colorScheme(darkTheme)
     MaterialTheme(
         colorScheme = colorScheme,
         typography = ScholarInkTypography,

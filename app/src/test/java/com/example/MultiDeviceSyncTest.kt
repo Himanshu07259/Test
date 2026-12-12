@@ -38,12 +38,17 @@ import com.example.ui.components.WhiteboardBgPreset
 import com.example.ui.components.WhiteboardSnapshot
 import com.example.ui.components.WhiteboardStroke
 import com.example.ui.components.clampWhiteboardPositionPx
+import com.example.ui.theme.ScholarAppTheme
+import com.example.ui.theme.ThemeAppearanceMode
+import com.example.ui.theme.colorScheme
+import com.example.ui.theme.resolveDarkTheme
 import com.example.model.SyncPhase
 import com.example.pdf.PdfDocumentManager
 import com.example.pdf.SourceDeleteResult
 import com.example.pdf.rotateNormalizedPoint
 import com.example.pdf.unrotateNormalizedPoint
 import com.example.viewmodel.FitPreset
+import com.example.viewmodel.LibraryViewModel
 import com.example.viewmodel.ReaderViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -1817,6 +1822,312 @@ class MultiDeviceSyncTest {
         assertEquals(DownloadState.LOCAL_ONLY, afterB.downloadState)
         assertTrue(pdfFile.exists())
         assertTrue(offlineCopyB.exists())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `scenario 38 - resizable text and sticky annotations, per-doc sync status, folder stats, multi-import, and linked local files retention`() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            // 1. AnnotationPayloadCodec fontSizeNorm round-trip
+            val rawTextPayload = AnnotationPayload(
+                bounds = NormRect(0.15f, 0.2f, 0.45f, 0.28f),
+                fontSizeNorm = 0.048f
+            )
+            val decodedTextPayload = AnnotationPayloadCodec.decode(AnnotationPayloadCodec.encode(rawTextPayload))
+            assertEquals(0.048f, decodedTextPayload.fontSizeNorm!!, 0.0005f)
+
+            val syncA = createCoordinator(dbA, tempDirA)
+            val pdf1 = writeSamplePdfFile(tempDirA, "doc_one_38.pdf", "Doc One 38")
+            val pdf2 = writeSamplePdfFile(tempDirA, "doc_two_38.pdf", "Doc Two 38")
+
+            val rootFolder = syncA.createFolder(userId, "Physics", parentFolderId = null)
+            val childFolder = syncA.createFolder(userId, "Mechanics", parentFolderId = rootFolder.id)
+
+            val doc1 = (syncA.registerImportedPdf(
+                userId = userId,
+                title = "Doc One 38",
+                contentHash = "sha256_38_1",
+                fileSizeBytes = pdf1.length(),
+                pageCount = 5,
+                localFile = pdf1,
+                thumbnailPath = null,
+                folderId = rootFolder.id,
+                sourceUri = "content://linked/doc_one_38.pdf"
+            ) as ImportPdfOutcome.Imported).document
+
+            val doc2 = (syncA.registerImportedPdf(
+                userId = userId,
+                title = "Doc Two 38",
+                contentHash = "sha256_38_2",
+                fileSizeBytes = pdf2.length(),
+                pageCount = 3,
+                localFile = pdf2,
+                thumbnailPath = null,
+                folderId = childFolder.id,
+                sourceUri = "content://unlinked/doc_two_38.pdf"
+            ) as ImportPdfOutcome.Imported).document
+
+            // Upload doc1 to Drive so doc1 is cloud-synced while doc2 stays local-only
+            assertTrue(syncA.uploadDocumentToDrive(doc1.id).isSuccess)
+            syncA.syncNow(userId)
+
+            var scannedItems = listOf(
+                com.example.pdf.DeviceLocalPdf(
+                    uriString = "content://linked/doc_one_38.pdf",
+                    title = "Doc One 38",
+                    fileSizeBytes = pdf1.length(),
+                    thumbnailPath = null,
+                    modifiedMs = 2000L,
+                    sourceLabel = "LinkedFolder",
+                    fromLinkedFolder = true
+                ),
+                com.example.pdf.DeviceLocalPdf(
+                    uriString = "content://unlinked/doc_two_38.pdf",
+                    title = "Doc Two 38",
+                    fileSizeBytes = pdf2.length(),
+                    thumbnailPath = null,
+                    modifiedMs = 1000L,
+                    sourceLabel = "Downloads",
+                    fromLinkedFolder = false
+                )
+            )
+            val customPdfMgr = object : PdfDocumentManager(context) {
+                override suspend fun scanDeviceLocalPdfs(maxResults: Int): List<com.example.pdf.DeviceLocalPdf> =
+                    scannedItems
+
+                override suspend fun importFromUri(uri: android.net.Uri): Result<com.example.pdf.ImportedPdfMetadata> {
+                    val srcFile = File(uri.path ?: "")
+                    val bytes = srcFile.readBytes()
+                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(bytes).joinToString("") { "%02x".format(it) }
+                    val outFile = File(tempDirA, "imp_${srcFile.name}")
+                    outFile.writeBytes(bytes)
+                    return Result.success(
+                        com.example.pdf.ImportedPdfMetadata(
+                            title = srcFile.nameWithoutExtension,
+                            contentHash = digest,
+                            fileSizeBytes = bytes.size.toLong(),
+                            pageCount = 4,
+                            localFile = outFile,
+                            thumbnailPath = null,
+                            thumbnailBase64 = null,
+                            sourceUri = uri.toString(),
+                            sourceLocation = srcFile.absolutePath
+                        )
+                    )
+                }
+            }
+
+            // 2. Folder stats & LOCAL_FILES retention
+            val vmStore = androidx.lifecycle.ViewModelStore()
+            val libVm = com.example.viewmodel.LibraryViewModel(userId, syncA, customPdfMgr)
+            vmStore.put("lib_38", libVm)
+            val readerVm1 = ReaderViewModel(userId, doc1.id, syncA, customPdfMgr)
+            val readerVm2 = ReaderViewModel(userId, doc2.id, syncA, customPdfMgr)
+            vmStore.put("r1_38", readerVm1)
+            vmStore.put("r2_38", readerVm2)
+            try {
+                kotlinx.coroutines.withTimeout(10_000L) {
+                    val rootStatsState = libVm.uiState.first { it.folderStats.containsKey(rootFolder.id) }
+                    val rootStats = rootStatsState.folderStats[rootFolder.id]!!
+                    assertEquals(1, rootStats.directFileCount)
+                    assertEquals(2, rootStats.totalFileCount)
+                    assertEquals(1, rootStats.directSubfolderCount)
+                    assertEquals(1, rootStats.totalSubfolderCount)
+                    assertEquals(pdf1.length() + pdf2.length(), rootStats.totalSizeBytes)
+                    assertEquals(1, rootStats.cloudSyncedCount)
+                    assertEquals(2, rootStats.offlineReadyCount)
+
+                    // Linked folder PDF remains visible in LOCAL_FILES even after import, while unlinked PDF is hidden
+                    libVm.setFilterOption(com.example.viewmodel.LibraryFilterOption.LOCAL_FILES)
+                    val localState = libVm.uiState.first {
+                        it.filterOption == com.example.viewmodel.LibraryFilterOption.LOCAL_FILES &&
+                            it.deviceLocalPdfs.isNotEmpty()
+                    }
+                    assertTrue(localState.deviceLocalPdfs.any { it.uriString == "content://linked/doc_one_38.pdf" })
+                    assertFalse(localState.deviceLocalPdfs.any { it.uriString == "content://unlinked/doc_two_38.pdf" })
+
+                    // Once deleted/removed from the phone folder, it leaves LOCAL_FILES
+                    scannedItems = emptyList()
+                    libVm.refreshDeviceLocalPdfs()
+                    val clearedLocalState = libVm.uiState.first {
+                        it.filterOption == com.example.viewmodel.LibraryFilterOption.LOCAL_FILES &&
+                            !it.isScanningLocalFiles &&
+                            it.deviceLocalPdfs.isEmpty()
+                    }
+                    assertTrue(clearedLocalState.deviceLocalPdfs.isEmpty())
+
+                    // Multi-PDF import imports multiple files in a single call
+                    val pdf3 = writeSamplePdfFile(tempDirA, "multi_a.pdf", "Multi A")
+                    val pdf4 = writeSamplePdfFile(tempDirA, "multi_b.pdf", "Multi B")
+                    val countBeforeMulti = syncA.observeDocuments(userId).first().size
+                    libVm.importPdfs(listOf(android.net.Uri.fromFile(pdf3), android.net.Uri.fromFile(pdf4)))
+                    val docsAfterMulti = syncA.observeDocuments(userId).first { it.size == countBeforeMulti + 2 }
+                    assertTrue(docsAfterMulti.any { it.title == "multi_a" })
+                    assertTrue(docsAfterMulti.any { it.title == "multi_b" })
+
+                    // 3. Per-PDF sync status in ReaderViewModel is isolated from other documents
+                    readerVm1.uiState.first { it.document != null }
+                    readerVm2.uiState.first { it.document != null }
+                    val r2InitialStatus = readerVm2.uiState.first { it.syncStatus.isLocalOnly }
+                    assertEquals("Local only", r2InitialStatus.syncStatus.statusLabelOverride)
+
+                    // Pause syncing ONLY doc1 -> doc1 shows Paused while doc2 stays unaffected
+                    syncA.toggleDocumentSyncPaused(doc1.id)
+                    val r1PausedStatus = readerVm1.uiState.first { it.syncStatus.isPaused }
+                    assertEquals("Paused", r1PausedStatus.syncStatus.statusLabelOverride)
+                    assertFalse(readerVm2.uiState.value.syncStatus.isPaused)
+
+                    // Pending outbox change on doc2 makes doc2 show Pending without making doc1 Pending
+                    readerVm2.addFreehandStroke(0, listOf(NormPoint(0.2f, 0.2f), NormPoint(0.5f, 0.2f)), isHighlighter = false)
+                    val r2Pending = readerVm2.uiState.first { it.syncStatus.pendingCount >= 1 }
+                    assertTrue(r2Pending.syncStatus.pendingCount >= 1)
+                    assertEquals(0, readerVm1.uiState.value.syncStatus.pendingCount)
+
+                    // 4. Resizing TEXT_NOTE scales fontSizeNorm, and resizing STICKY_NOTE updates bounds
+                    readerVm1.addNoteAnnotation(
+                        pageIndex = 0,
+                        isStickyPin = false,
+                        normX = 0.4f,
+                        normY = 0.4f,
+                        text = "Resizable text",
+                        fontSizeNorm = 0.030f
+                    )
+                    val addedTextAnn = readerVm1.uiState.first { st ->
+                        st.annotations.any { it.type == AnnotationType.TEXT_NOTE }
+                    }.annotations.first { it.type == AnnotationType.TEXT_NOTE }
+                    assertEquals(0.030f, addedTextAnn.payload.fontSizeNorm ?: 0f, 0.001f)
+
+                    val initialBox = addedTextAnn.payload.boundingBox()
+                    val enlargedBox = NormRect(
+                        left = initialBox.left,
+                        top = initialBox.top,
+                        right = (initialBox.left + initialBox.width * 1.5f).coerceAtMost(0.98f),
+                        bottom = (initialBox.top + initialBox.height * 1.5f).coerceAtMost(0.98f)
+                    )
+                    readerVm1.resizeAnnotation(addedTextAnn, enlargedBox)
+                    val resizedTextAnn = readerVm1.uiState.first { st ->
+                        val a = st.annotations.firstOrNull { it.id == addedTextAnn.id }
+                        a != null && (a.payload.fontSizeNorm ?: 0f) > 0.040f
+                    }.annotations.first { it.id == addedTextAnn.id }
+                    assertTrue((resizedTextAnn.payload.fontSizeNorm ?: 0f) > 0.040f)
+
+                    readerVm1.stepAnnotationSize(resizedTextAnn, increase = true)
+                    val steppedTextAnn = readerVm1.uiState.first { st ->
+                        val a = st.annotations.firstOrNull { it.id == addedTextAnn.id }
+                        a != null && (a.payload.fontSizeNorm ?: 0f) > (resizedTextAnn.payload.fontSizeNorm ?: 0f)
+                    }.annotations.first { it.id == addedTextAnn.id }
+                    assertTrue((steppedTextAnn.payload.fontSizeNorm ?: 0f) > (resizedTextAnn.payload.fontSizeNorm ?: 0f))
+
+                    // Sticky note resize via stepAnnotationSize
+                    readerVm1.addNoteAnnotation(
+                        pageIndex = 0,
+                        isStickyPin = true,
+                        normX = 0.6f,
+                        normY = 0.6f,
+                        text = "Resizable sticky"
+                    )
+                    val addedSticky = readerVm1.uiState.first { st ->
+                        st.annotations.any { it.type == AnnotationType.STICKY_NOTE }
+                    }.annotations.first { it.type == AnnotationType.STICKY_NOTE }
+                    val stickyOrigW = addedSticky.payload.boundingBox().width
+                    readerVm1.stepAnnotationSize(addedSticky, increase = true)
+                    val enlargedSticky = readerVm1.uiState.first { st ->
+                        val a = st.annotations.firstOrNull { it.id == addedSticky.id }
+                        a != null && a.payload.boundingBox().width > stickyOrigW + 0.005f
+                    }.annotations.first { it.id == addedSticky.id }
+                    assertTrue(enlargedSticky.payload.boundingBox().width > stickyOrigW)
+                }
+            } finally {
+                vmStore.clear()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `scenario 39 - all 12 UI themes have distinct light and dark palettes, Retro Amber is default, and settings persist theme and appearance`() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        try {
+            // 1. All 12 themes present with Retro Amber & Slate as default fallback
+            assertEquals(12, ScholarAppTheme.entries.size)
+            assertEquals(ScholarAppTheme.RETRO_AMBER_SLATE, ScholarAppTheme.fromRaw(null))
+            assertEquals(ScholarAppTheme.RETRO_AMBER_SLATE, ScholarAppTheme.fromRaw("NON_EXISTENT"))
+            assertEquals(ThemeAppearanceMode.AUTO, ThemeAppearanceMode.fromRaw(null))
+
+            // 2. Distinct Light and Dark schemes across all 12 themes
+            val lightBgPrimaries = ScholarAppTheme.entries.map { t ->
+                val s = t.colorScheme(false)
+                s.background to s.primary
+            }.toSet()
+            val darkBgPrimaries = ScholarAppTheme.entries.map { t ->
+                val s = t.colorScheme(true)
+                s.background to s.primary
+            }.toSet()
+            assertEquals(12, lightBgPrimaries.size)
+            assertEquals(12, darkBgPrimaries.size)
+            ScholarAppTheme.entries.forEach { t ->
+                val light = t.colorScheme(false)
+                val dark = t.colorScheme(true)
+                assertFalse("Light & dark background should differ for ${t.name}", light.background == dark.background)
+            }
+
+            // 3. Appearance resolution
+            assertFalse(resolveDarkTheme(ThemeAppearanceMode.LIGHT, legacyDarkStudyTheme = true, systemDark = true))
+            assertTrue(resolveDarkTheme(ThemeAppearanceMode.DARK, legacyDarkStudyTheme = false, systemDark = false))
+            assertFalse(resolveDarkTheme(ThemeAppearanceMode.AUTO, legacyDarkStudyTheme = false, systemDark = false))
+            assertTrue(resolveDarkTheme(ThemeAppearanceMode.AUTO, legacyDarkStudyTheme = false, systemDark = true))
+            assertTrue(resolveDarkTheme(ThemeAppearanceMode.AUTO, legacyDarkStudyTheme = true, systemDark = false))
+
+            // 4. LibraryViewModel -> PdfDocumentManager persistence across instances
+            val syncA = createCoordinator(dbA, tempDirA)
+            val pdfMgr1 = PdfDocumentManager(context)
+            val vmStore = androidx.lifecycle.ViewModelStore()
+            val libVm = LibraryViewModel(userId, syncA, pdfMgr1)
+            vmStore.put("lib_39", libVm)
+            try {
+                kotlinx.coroutines.withTimeout(10_000L) {
+                    val initial = libVm.uiState.first { it.preferences.userId == userId }
+                    assertEquals(ScholarAppTheme.RETRO_AMBER_SLATE, initial.appTheme)
+                    assertEquals(ThemeAppearanceMode.AUTO, initial.themeAppearance)
+
+                    libVm.setAppTheme(ScholarAppTheme.MIDNIGHT_ELECTRIC_CYBERPUNK)
+                    libVm.setThemeAppearance(ThemeAppearanceMode.DARK)
+
+                    val updated = libVm.uiState.first {
+                        it.appTheme == ScholarAppTheme.MIDNIGHT_ELECTRIC_CYBERPUNK &&
+                            it.themeAppearance == ThemeAppearanceMode.DARK &&
+                            it.preferences.darkStudyTheme
+                    }
+                    assertEquals(ScholarAppTheme.MIDNIGHT_ELECTRIC_CYBERPUNK, updated.appTheme)
+                    assertEquals(ThemeAppearanceMode.DARK, updated.themeAppearance)
+                    assertTrue(updated.preferences.darkStudyTheme)
+
+                    // Switch to Light mode on Matcha & Moss
+                    libVm.setAppTheme(ScholarAppTheme.MATCHA_MOSS)
+                    libVm.setThemeAppearance(ThemeAppearanceMode.LIGHT)
+                    val lightUpdated = libVm.uiState.first {
+                        it.appTheme == ScholarAppTheme.MATCHA_MOSS &&
+                            it.themeAppearance == ThemeAppearanceMode.LIGHT &&
+                            !it.preferences.darkStudyTheme
+                    }
+                    assertEquals(ScholarAppTheme.MATCHA_MOSS, lightUpdated.appTheme)
+                    assertEquals(ThemeAppearanceMode.LIGHT, lightUpdated.themeAppearance)
+
+                    // New PdfDocumentManager instance reads persisted choice
+                    val pdfMgr2 = PdfDocumentManager(context)
+                    assertEquals(ScholarAppTheme.MATCHA_MOSS, pdfMgr2.appTheme.value)
+                    assertEquals(ThemeAppearanceMode.LIGHT, pdfMgr2.themeAppearance.value)
+                }
+            } finally {
+                vmStore.clear()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }
 

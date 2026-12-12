@@ -199,6 +199,7 @@ fun ReaderScreen(
     onOpenSyncCenter: () -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val dimensionVersion by viewModel.pageDimensionVersion.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -724,7 +725,7 @@ fun ReaderScreen(
                                 }
                         ) {
                             val pageBuilder: @Composable (Int) -> Unit = { pageIndex ->
-                                val dim = remember(pageIndex, state.rotationDegrees) {
+                                val dim = remember(pageIndex, state.rotationDegrees, dimensionVersion) {
                                     viewModel.getPageDimension(pageIndex)
                                 }
                                 val aspectRatio = dim.heightPt.toFloat() / dim.widthPt.coerceAtLeast(1).toFloat()
@@ -1159,17 +1160,6 @@ fun ReaderScreen(
                                     }
                                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                     DropdownMenuItem(
-                                        text = { Text("Page Number Bar") },
-                                        trailingIcon = {
-                                            Switch(
-                                                checked = state.isPageBarEnabled,
-                                                onCheckedChange = null
-                                            )
-                                        },
-                                        onClick = { viewModel.togglePageBar() },
-                                        modifier = Modifier.testTag("toggle_page_bar_menu")
-                                    )
-                                    DropdownMenuItem(
                                         text = { Text("Tools Bar") },
                                         trailingIcon = {
                                             Switch(
@@ -1179,6 +1169,17 @@ fun ReaderScreen(
                                         },
                                         onClick = { viewModel.toggleToolsBar() },
                                         modifier = Modifier.testTag("toggle_tools_bar_menu")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Page Number Bar") },
+                                        trailingIcon = {
+                                            Switch(
+                                                checked = state.isPageBarEnabled,
+                                                onCheckedChange = null
+                                            )
+                                        },
+                                        onClick = { viewModel.togglePageBar() },
+                                        modifier = Modifier.testTag("toggle_page_bar_menu")
                                     )
                                 }
                             }
@@ -1321,12 +1322,29 @@ fun ReaderScreen(
                     exit = fadeOut()
                 ) {
                     if (selectedAnn != null) {
+                        val isEditableNote = selectedAnn.type == AnnotationType.TEXT_NOTE ||
+                            selectedAnn.type == AnnotationType.STICKY_NOTE ||
+                            !selectedAnn.textContent.isNullOrBlank() ||
+                            selectedAnn.payload.images.isNotEmpty()
+                        val isResizableNote = selectedAnn.type == AnnotationType.TEXT_NOTE ||
+                            selectedAnn.type == AnnotationType.STICKY_NOTE
                         SelectedAnnotationActionBar(
                             onRecolor = { newColor ->
                                 viewModel.updateAnnotationStyleOrText(selectedAnn, colorArgb = newColor)
                             },
                             onDelete = viewModel::deleteSelectedAnnotation,
-                            onClose = viewModel::clearSelectedAnnotation
+                            onClose = viewModel::clearSelectedAnnotation,
+                            onEdit = if (isEditableNote) {
+                                {
+                                    editingNoteAnnotation = selectedAnn
+                                    viewModel.clearSelectedAnnotation()
+                                }
+                            } else {
+                                null
+                            },
+                            showSizeControls = isResizableNote,
+                            onDecreaseSize = { viewModel.stepAnnotationSize(selectedAnn, increase = false) },
+                            onIncreaseSize = { viewModel.stepAnnotationSize(selectedAnn, increase = true) }
                         )
                     }
                 }
@@ -1342,6 +1360,7 @@ fun ReaderScreen(
                             highlighterWidthNorm = state.highlighterWidthNorm,
                             highlighterOpacity = state.highlighterOpacity,
                             eraserRadiusNorm = state.eraserRadiusNorm,
+                            textNoteSizeNorm = state.textNoteSizeNorm,
                             canUndo = state.canUndo,
                             canRedo = state.canRedo,
                             onSelectTool = viewModel::setActiveTool,
@@ -1352,6 +1371,7 @@ fun ReaderScreen(
                             onHighlighterWidthChange = viewModel::setHighlighterWidth,
                             onHighlighterOpacityChange = viewModel::setHighlighterOpacity,
                             onEraserRadiusChange = viewModel::setEraserRadius,
+                            onTextNoteSizeChange = viewModel::setTextNoteSizeNorm,
                             onUndo = viewModel::undo,
                             onRedo = viewModel::redo,
                             isWhiteboardOpen = isWhiteboardOpen,
@@ -1453,15 +1473,18 @@ fun ReaderScreen(
     }
 
     pendingNotePlacement?.let { placement ->
+        val isTextNote = !placement.isStickyPin && !placement.fromSelection
         NoteEditorDialog(
             title = if (placement.isStickyPin) "Add Sticky Note" else "Add Text Annotation",
             initialText = "",
-            initialColorArgb = state.highlighterColorArgb,
+            initialColorArgb = if (placement.isStickyPin) state.highlighterColorArgb else state.penColorArgb,
             initialImages = emptyList(),
             allowImages = placement.isStickyPin,
+            allowFontSize = isTextNote,
+            initialFontSizeNorm = state.textNoteSizeNorm,
             onEncodeImage = viewModel::encodeStickyNoteImage,
             onDismiss = { pendingNotePlacement = null },
-            onSave = { text, colorArgb, images ->
+            onSave = { text, colorArgb, images, fontSizeNorm ->
                 if (placement.fromSelection) {
                     viewModel.commitTextMarkup(
                         type = AnnotationType.TEXT_HIGHLIGHT,
@@ -1470,6 +1493,9 @@ fun ReaderScreen(
                         noteImages = images
                     )
                 } else {
+                    if (isTextNote && fontSizeNorm != null) {
+                        viewModel.setTextNoteSizeNorm(fontSizeNorm)
+                    }
                     viewModel.addNoteAnnotation(
                         pageIndex = placement.pageIndex,
                         isStickyPin = placement.isStickyPin,
@@ -1477,7 +1503,8 @@ fun ReaderScreen(
                         normY = placement.normY,
                         text = text,
                         colorArgb = colorArgb,
-                        images = images
+                        images = images,
+                        fontSizeNorm = if (isTextNote) fontSizeNorm else null
                     )
                 }
                 pendingNotePlacement = null
@@ -1489,26 +1516,43 @@ fun ReaderScreen(
         val supportsImages = noteAnn.type == AnnotationType.STICKY_NOTE ||
             noteAnn.type.isTextMarkup ||
             noteAnn.payload.images.isNotEmpty()
+        val isTextNote = noteAnn.type == AnnotationType.TEXT_NOTE
+        val isMoveResizable = noteAnn.type == AnnotationType.TEXT_NOTE || noteAnn.type == AnnotationType.STICKY_NOTE
         NoteEditorDialog(
-            title = if (noteAnn.type == AnnotationType.STICKY_NOTE) "Sticky Note" else "Study Note",
+            title = when (noteAnn.type) {
+                AnnotationType.STICKY_NOTE -> "Sticky Note"
+                AnnotationType.TEXT_NOTE -> "Edit Text Annotation"
+                else -> "Study Note"
+            },
             initialText = noteAnn.textContent.orEmpty(),
             initialColorArgb = noteAnn.colorArgb,
             initialImages = noteAnn.payload.images,
             allowImages = supportsImages,
+            allowFontSize = isTextNote,
+            initialFontSizeNorm = noteAnn.payload.fontSizeNorm ?: state.textNoteSizeNorm,
+            showMoveResize = isMoveResizable,
             anchorQuote = noteAnn.anchorText,
             showDelete = true,
             onEncodeImage = viewModel::encodeStickyNoteImage,
+            onMoveResize = {
+                editingNoteAnnotation = null
+                viewModel.selectAnnotationFromReader(noteAnn)
+            },
             onDelete = {
                 viewModel.deleteAnnotationDirect(noteAnn)
                 editingNoteAnnotation = null
             },
             onDismiss = { editingNoteAnnotation = null },
-            onSave = { text, colorArgb, images ->
+            onSave = { text, colorArgb, images, fontSizeNorm ->
+                if (isTextNote && fontSizeNorm != null) {
+                    viewModel.setTextNoteSizeNorm(fontSizeNorm)
+                }
                 viewModel.updateAnnotationStyleOrText(
                     before = noteAnn,
                     colorArgb = colorArgb,
                     textContent = text,
-                    images = if (supportsImages) images else null
+                    images = if (supportsImages) images else null,
+                    fontSizeNorm = if (isTextNote) fontSizeNorm else null
                 )
                 editingNoteAnnotation = null
             }
@@ -1660,17 +1704,22 @@ private fun NoteEditorDialog(
     initialColorArgb: Long,
     initialImages: List<String> = emptyList(),
     allowImages: Boolean = false,
+    allowFontSize: Boolean = false,
+    initialFontSizeNorm: Float = 0.032f,
+    showMoveResize: Boolean = false,
     anchorQuote: String? = null,
     showDelete: Boolean = false,
     onEncodeImage: suspend (Uri) -> Result<String> = { Result.failure(UnsupportedOperationException()) },
+    onMoveResize: () -> Unit = {},
     onDelete: () -> Unit = {},
     onDismiss: () -> Unit,
-    onSave: (String, Long, List<String>) -> Unit
+    onSave: (String, Long, List<String>, Float?) -> Unit
 ) {
     val context = LocalContext.current
     val dialogScope = rememberCoroutineScope()
     var text by remember { mutableStateOf(initialText) }
     var selectedColor by remember { mutableStateOf(initialColorArgb) }
+    var fontSizeNorm by remember { mutableFloatStateOf(initialFontSizeNorm.coerceIn(0.016f, 0.09f)) }
     var images by remember { mutableStateOf(initialImages) }
     var isEncodingImage by remember { mutableStateOf(false) }
     var imageError by remember { mutableStateOf<String?>(null) }
@@ -1831,6 +1880,23 @@ private fun NoteEditorDialog(
                         )
                     }
                 }
+                if (allowFontSize) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Text Size (${(fontSizeNorm * 500).roundToInt()} pt)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Slider(
+                            value = fontSizeNorm,
+                            onValueChange = { fontSizeNorm = it },
+                            valueRange = 0.016f..0.09f,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("note_editor_font_size_slider")
+                        )
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DefaultAnnotationSwatches.take(5).forEach { swatch ->
                         val colorLong = swatch.toArgb().toLong() and 0xFFFFFFFFL
@@ -1853,7 +1919,7 @@ private fun NoteEditorDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(text, selectedColor, images) },
+                onClick = { onSave(text, selectedColor, images, if (allowFontSize) fontSizeNorm else null) },
                 enabled = !isEncodingImage && (text.isNotBlank() || images.isNotEmpty()),
                 modifier = Modifier.testTag("note_editor_save_button")
             ) {
@@ -1861,7 +1927,15 @@ private fun NoteEditorDialog(
             }
         },
         dismissButton = {
-            Row {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (showMoveResize) {
+                    TextButton(
+                        onClick = onMoveResize,
+                        modifier = Modifier.testTag("note_editor_move_resize_button")
+                    ) {
+                        Text("Resize")
+                    }
+                }
                 if (showDelete) {
                     TextButton(onClick = onDelete) {
                         Text("Delete", color = MaterialTheme.colorScheme.error)

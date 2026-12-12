@@ -114,6 +114,7 @@ import com.example.ui.components.SyncCenterSheet
 import com.example.ui.components.SyncStatusPill
 import com.example.ui.components.formatStorageBytes
 import com.example.viewmodel.DriveAuthRequest
+import com.example.viewmodel.FolderStats
 import com.example.viewmodel.LibraryFilterOption
 import com.example.viewmodel.LibrarySortOption
 import com.example.viewmodel.LibraryViewModel
@@ -147,6 +148,7 @@ fun LibraryScreen(
     var renamingFolder by remember { mutableStateOf<Folder?>(null) }
     var renamingDoc by remember { mutableStateOf<PdfDoc?>(null) }
     var movingDoc by remember { mutableStateOf<PdfDoc?>(null) }
+    var infoFolder by remember { mutableStateOf<Folder?>(null) }
     var infoDoc by remember { mutableStateOf<PdfDoc?>(null) }
     var infoDeviceLocal by remember { mutableStateOf<DeviceLocalPdf?>(null) }
     var removingFromAppDoc by remember { mutableStateOf<PdfDoc?>(null) }
@@ -156,10 +158,10 @@ fun LibraryScreen(
     var pendingDriveAuthRequest by remember { mutableStateOf<DriveAuthRequest?>(null) }
 
     val pdfPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            viewModel.importPdf(uri)
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importPdfs(uris)
         }
     }
 
@@ -561,7 +563,7 @@ fun LibraryScreen(
                         Text(
                             text = when {
                                 state.searchQuery.isNotBlank() -> "No matching PDFs or folders"
-                                state.filterOption == LibraryFilterOption.LOCAL_FILES -> "No unopened local PDFs"
+                                state.filterOption == LibraryFilterOption.LOCAL_FILES -> "No local PDFs found"
                                 state.filterOption == LibraryFilterOption.FAVORITES -> "No favorite PDFs yet"
                                 state.filterOption == LibraryFilterOption.LOCAL_UNUPLOADED -> "No local unuploaded PDFs on this device"
                                 state.filterOption == LibraryFilterOption.UNSYNCED -> "Everything is synced"
@@ -573,7 +575,7 @@ fun LibraryScreen(
                         Text(
                             text = when {
                                 state.searchQuery.isNotBlank() -> "Try a different keyword or clear your search filter."
-                                state.filterOption == LibraryFilterOption.LOCAL_FILES -> "Unopened PDFs stored on your device appear here. Tap Add Phone Folder to include folders like Downloads or Documents. Imported PDFs appear in All and Local Only."
+                                state.filterOption == LibraryFilterOption.LOCAL_FILES -> "PDFs stored in your linked phone folders stay here until removed from the folder. Unlinked device PDFs appear here until imported."
                                 state.filterOption == LibraryFilterOption.FAVORITES -> "Use the 3-dots menu on any PDF card to add it to Favorites."
                                 state.filterOption == LibraryFilterOption.LOCAL_UNUPLOADED -> "Locally imported PDFs that have not been uploaded to Google Drive yet appear here."
                                 state.filterOption == LibraryFilterOption.UNSYNCED -> "Paused PDFs or documents with pending sync changes appear here."
@@ -597,6 +599,7 @@ fun LibraryScreen(
                         FolderCard(
                             folder = folder,
                             onClick = { viewModel.openFolder(folder.id) },
+                            onInfo = { infoFolder = folder },
                             onRename = { renamingFolder = folder },
                             onDelete = { deletingFolder = folder }
                         )
@@ -670,6 +673,8 @@ fun LibraryScreen(
             userEmail = userEmail,
             syncStatus = state.syncStatus,
             preferences = state.preferences,
+            appTheme = state.appTheme,
+            themeAppearance = state.themeAppearance,
             syncViewingSettings = state.syncViewingSettings,
             connectedDevices = state.connectedDevices,
             currentDeviceId = currentDeviceId,
@@ -693,6 +698,8 @@ fun LibraryScreen(
                 }
             },
             onUpdatePreferences = viewModel::updatePreferences,
+            onSelectAppTheme = viewModel::setAppTheme,
+            onSelectThemeAppearance = viewModel::setThemeAppearance,
             onToggleSyncViewingSettings = viewModel::setSyncViewingSettings,
             onClearCache = viewModel::clearLocalCache,
             onRemoveDevice = viewModel::removeConnectedDevice,
@@ -751,6 +758,15 @@ fun LibraryScreen(
                 viewModel.moveDocument(doc, targetId)
                 movingDoc = null
             }
+        )
+    }
+
+    infoFolder?.let { folder ->
+        FolderInfoDialog(
+            folder = folder,
+            stats = state.folderStats[folder.id] ?: FolderStats(),
+            allFolders = state.allFolders,
+            onDismiss = { infoFolder = null }
         )
     }
 
@@ -958,6 +974,7 @@ fun LibraryScreen(
 private fun FolderCard(
     folder: Folder,
     onClick: () -> Unit,
+    onInfo: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -991,10 +1008,19 @@ private fun FolderCard(
                 modifier = Modifier.weight(1f)
             )
             Box {
-                IconButton(onClick = { menuExpanded = true }) {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.testTag("folder_menu_${folder.id}")
+                ) {
                     Icon(Icons.Filled.MoreVert, "Folder options")
                 }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Info") },
+                        leadingIcon = { Icon(Icons.Filled.Info, null) },
+                        onClick = { menuExpanded = false; onInfo() },
+                        modifier = Modifier.testTag("folder_info_${folder.id}")
+                    )
                     DropdownMenuItem(
                         text = { Text("Rename") },
                         leadingIcon = { Icon(Icons.Filled.Edit, null) },
@@ -1683,6 +1709,90 @@ private fun DeviceLocalInfoDialog(
                 InfoRow(label = "Location", value = location)
                 InfoRow(label = "Status", value = "Not opened in ScholarInk yet")
                 InfoRow(label = "Last Modified", value = modifiedLabel)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+private fun FolderInfoDialog(
+    folder: Folder,
+    stats: FolderStats,
+    allFolders: List<Folder>,
+    onDismiss: () -> Unit
+) {
+    val folderPath = remember(folder.id, folder.parentFolderId, allFolders) {
+        val byId = allFolders.associateBy { it.id }
+        val names = mutableListOf<String>()
+        var cursor: String? = folder.parentFolderId
+        val visited = mutableSetOf(folder.id)
+        while (cursor != null && visited.add(cursor)) {
+            val parent = byId[cursor] ?: break
+            names.add(parent.name)
+            cursor = parent.parentFolderId
+        }
+        if (names.isEmpty()) "Library" else "Library / ${names.reversed().joinToString(" / ")}"
+    }
+    val updatedLabel = remember(folder.updatedAtClientMs) {
+        if (folder.updatedAtClientMs > 0L) {
+            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                .format(Date(folder.updatedAtClientMs))
+        } else {
+            "Unknown"
+        }
+    }
+    val fileCountLabel = if (stats.directFileCount == stats.totalFileCount) {
+        "${stats.totalFileCount}"
+    } else {
+        "${stats.totalFileCount} (${stats.directFileCount} direct, ${stats.totalFileCount - stats.directFileCount} in subfolders)"
+    }
+    val subfolderLabel = if (stats.directSubfolderCount == stats.totalSubfolderCount) {
+        "${stats.totalSubfolderCount}"
+    } else {
+        "${stats.directSubfolderCount} direct (${stats.totalSubfolderCount} total)"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Folder Info") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .testTag("folder_info_dialog"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .size(72.dp)
+                        .clip(MaterialTheme.shapes.medium)
+                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f))
+                        .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Folder,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(40.dp)
+                    )
+                }
+                InfoRow(label = "Full Name", value = folder.name)
+                InfoRow(label = "Location", value = folderPath)
+                InfoRow(label = "PDF Files", value = fileCountLabel)
+                InfoRow(label = "Subfolders", value = subfolderLabel)
+                InfoRow(label = "Total Size", value = formatStorageBytes(stats.totalSizeBytes))
+                InfoRow(
+                    label = "Storage & Sync",
+                    value = "${stats.cloudSyncedCount} synced to Drive • ${stats.offlineReadyCount} stored offline"
+                )
+                InfoRow(label = "Annotations", value = "${stats.totalAnnotationCount}")
+                InfoRow(label = "Last Updated", value = updatedLabel)
             }
         },
         confirmButton = {

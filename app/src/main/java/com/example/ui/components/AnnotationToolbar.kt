@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FormatStrikethrough
 import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.HorizontalRule
@@ -39,7 +40,9 @@ import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.StickyNote2
+import androidx.compose.material.icons.filled.TextDecrease
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.TextIncrease
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -75,6 +78,7 @@ fun AnnotationDock(
     highlighterWidthNorm: Float,
     highlighterOpacity: Float,
     eraserRadiusNorm: Float,
+    textNoteSizeNorm: Float = 0.032f,
     canUndo: Boolean,
     canRedo: Boolean,
     onSelectTool: (AnnotationTool) -> Unit,
@@ -86,6 +90,7 @@ fun AnnotationDock(
     onHighlighterWidthChange: (Float) -> Unit,
     onHighlighterOpacityChange: (Float) -> Unit,
     onEraserRadiusChange: (Float) -> Unit,
+    onTextNoteSizeChange: (Float) -> Unit = {},
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     modifier: Modifier = Modifier
@@ -105,7 +110,8 @@ fun AnnotationDock(
                     activeTool == AnnotationTool.SHAPE_LINE ||
                     activeTool == AnnotationTool.SHAPE_ARROW ||
                     activeTool == AnnotationTool.SHAPE_RECT ||
-                    activeTool == AnnotationTool.SHAPE_CIRCLE
+                    activeTool == AnnotationTool.SHAPE_CIRCLE ||
+                    activeTool == AnnotationTool.TEXT_NOTE
                 )
         ) {
             Surface(
@@ -129,6 +135,36 @@ fun AnnotationDock(
                             value = eraserRadiusNorm,
                             onValueChange = onEraserRadiusChange,
                             valueRange = 0.01f..0.07f
+                        )
+                    } else if (activeTool == AnnotationTool.TEXT_NOTE) {
+                        val selectedColor = penColorArgb
+                        val approxPt = kotlin.math.round(textNoteSizeNorm * 400f).toInt()
+                        Text("Text Colour & Size (${approxPt}pt)", style = MaterialTheme.typography.labelLarge)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            DefaultAnnotationSwatches.forEach { swatch ->
+                                val colorLong = swatch.toArgb().toLong() and 0xFFFFFFFFL
+                                val isSel = (selectedColor and 0x00FFFFFFL) == (colorLong and 0x00FFFFFFL)
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(swatch)
+                                        .border(
+                                            width = if (isSel) 2.5.dp else 1.dp,
+                                            color = if (isSel) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.outline,
+                                            shape = CircleShape
+                                        )
+                                        .clickable { onPenColorChange(colorLong) }
+                                )
+                            }
+                        }
+                        Slider(
+                            value = textNoteSizeNorm,
+                            onValueChange = onTextNoteSizeChange,
+                            valueRange = 0.016f..0.09f
                         )
                     } else {
                         val isHigh = activeTool == AnnotationTool.FREEHAND_HIGHLIGHT
@@ -291,14 +327,20 @@ fun AnnotationDock(
                     label = "Sticky",
                     selected = activeTool == AnnotationTool.STICKY_NOTE,
                     tag = "tool_sticky",
-                    onClick = { onSelectTool(AnnotationTool.STICKY_NOTE) }
+                    onClick = {
+                        showToolOptions = false
+                        onSelectTool(AnnotationTool.STICKY_NOTE)
+                    }
                 )
                 ToolButton(
                     icon = Icons.Filled.TextFields,
                     label = "Text",
                     selected = activeTool == AnnotationTool.TEXT_NOTE,
                     tag = "tool_text_note",
-                    onClick = { onSelectTool(AnnotationTool.TEXT_NOTE) }
+                    onClick = {
+                        showToolOptions = if (activeTool == AnnotationTool.TEXT_NOTE) !showToolOptions else false
+                        onSelectTool(AnnotationTool.TEXT_NOTE)
+                    }
                 )
                 ToolButton(
                     icon = Icons.Filled.PictureInPictureAlt,
@@ -442,6 +484,10 @@ fun SelectedAnnotationActionBar(
     onRecolor: (Long) -> Unit,
     onDelete: () -> Unit,
     onClose: () -> Unit,
+    onEdit: (() -> Unit)? = null,
+    showSizeControls: Boolean = false,
+    onDecreaseSize: (() -> Unit)? = null,
+    onIncreaseSize: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -452,7 +498,9 @@ fun SelectedAnnotationActionBar(
             .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(24.dp))
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -466,10 +514,39 @@ fun SelectedAnnotationActionBar(
                         .clickable { onRecolor(argb) }
                 )
             }
-            IconButton(onClick = onDelete, modifier = Modifier.size(40.dp)) {
+            if (showSizeControls && onDecreaseSize != null && onIncreaseSize != null) {
+                VerticalDivider(modifier = Modifier.padding(horizontal = 2.dp).size(width = 1.dp, height = 22.dp))
+                IconButton(
+                    onClick = onDecreaseSize,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .testTag("selected_ann_decrease_size")
+                ) {
+                    Icon(Icons.Filled.TextDecrease, "Decrease size")
+                }
+                IconButton(
+                    onClick = onIncreaseSize,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .testTag("selected_ann_increase_size")
+                ) {
+                    Icon(Icons.Filled.TextIncrease, "Increase size")
+                }
+            }
+            if (onEdit != null) {
+                IconButton(
+                    onClick = onEdit,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .testTag("selected_ann_edit")
+                ) {
+                    Icon(Icons.Filled.Edit, "Edit note")
+                }
+            }
+            IconButton(onClick = onDelete, modifier = Modifier.size(38.dp)) {
                 Icon(Icons.Filled.DeleteOutline, "Delete annotation", tint = MaterialTheme.colorScheme.error)
             }
-            IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = onClose, modifier = Modifier.size(38.dp)) {
                 Icon(Icons.Filled.Close, "Deselect")
             }
         }

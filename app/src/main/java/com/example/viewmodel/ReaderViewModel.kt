@@ -9,6 +9,7 @@ import com.example.model.AnnotationPayload
 import com.example.model.AnnotationTool
 import com.example.model.AnnotationType
 import com.example.model.Bookmark
+import com.example.model.DownloadState
 import com.example.model.NormPoint
 import com.example.model.NormRect
 import com.example.model.PdfAnnotation
@@ -18,6 +19,7 @@ import com.example.model.PdfSearchResult
 import com.example.model.ReaderColorMode
 import com.example.model.ReadingPreferences
 import com.example.model.ScrollMode
+import com.example.model.SyncPhase
 import com.example.model.SyncStatusUi
 import com.example.pdf.PdfDocumentManager
 import com.example.pdf.PdfPageDimension
@@ -33,6 +35,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
@@ -85,6 +88,7 @@ data class ReaderUiState(
     val highlighterWidthNorm: Float = 0.022f,
     val highlighterOpacity: Float = 0.42f,
     val eraserRadiusNorm: Float = 0.025f,
+    val textNoteSizeNorm: Float = 0.032f,
     val annotations: List<PdfAnnotation> = emptyList(),
     val bookmarks: List<Bookmark> = emptyList(),
     val outline: List<PdfOutlineItem> = emptyList(),
@@ -141,6 +145,7 @@ class ReaderViewModel(
     private val _highlighterWidthNorm = MutableStateFlow(0.022f)
     private val _highlighterOpacity = MutableStateFlow(0.42f)
     private val _eraserRadiusNorm = MutableStateFlow(0.025f)
+    private val _textNoteSizeNorm = MutableStateFlow(0.032f)
     private val _outline = MutableStateFlow<List<PdfOutlineItem>>(emptyList())
     private val _textSelection = MutableStateFlow<TextSelectionState?>(null)
     private val _selectedAnnotationId = MutableStateFlow<String?>(null)
@@ -149,6 +154,8 @@ class ReaderViewModel(
     private val _isSearching = MutableStateFlow(false)
     private val _searchResults = MutableStateFlow<List<PdfSearchResult>>(emptyList())
     private val _activeSearchIndex = MutableStateFlow(0)
+    private val _pageDimensionVersion = MutableStateFlow(0)
+    val pageDimensionVersion: StateFlow<Int> = _pageDimensionVersion.asStateFlow()
     private val _pageNavigationRequest = MutableSharedFlow<Int>(extraBufferCapacity = 4)
     val pageNavigationRequest: SharedFlow<Int> = _pageNavigationRequest.asSharedFlow()
 
@@ -157,6 +164,18 @@ class ReaderViewModel(
 
     private var initializedFromDoc = false
     private var autoReturnToReadPanOnClear = false
+
+    private data class ToolConfigBundle(
+        val tool: AnnotationTool,
+        val penColorArgb: Long,
+        val penWidthNorm: Float,
+        val highlighterColorArgb: Long,
+        val highlighterWidthNorm: Float,
+        val highlighterOpacity: Float,
+        val eraserRadiusNorm: Float,
+        val textNoteSizeNorm: Float,
+        val undoRedoFlags: Pair<Boolean, Boolean>
+    )
 
     private val toolConfigFlow = combine(
         _activeTool,
@@ -167,10 +186,23 @@ class ReaderViewModel(
     ) { tool, pCol, pW, hCol, hW ->
         listOf(tool, pCol, pW, hCol, hW)
     }.combine(
-        combine(_highlighterOpacity, _eraserRadiusNorm, _undoRedoFlags) { hOp, eRad, ur ->
-            Triple(hOp, eRad, ur)
+        combine(_highlighterOpacity, _eraserRadiusNorm, _textNoteSizeNorm, _undoRedoFlags) { hOp, eRad, tSize, ur ->
+            listOf(hOp, eRad, tSize, ur)
         }
-    ) { list, triple -> list to triple }
+    ) { list, extra ->
+        @Suppress("UNCHECKED_CAST")
+        ToolConfigBundle(
+            tool = list[0] as AnnotationTool,
+            penColorArgb = list[1] as Long,
+            penWidthNorm = list[2] as Float,
+            highlighterColorArgb = list[3] as Long,
+            highlighterWidthNorm = list[4] as Float,
+            highlighterOpacity = extra[0] as Float,
+            eraserRadiusNorm = extra[1] as Float,
+            textNoteSizeNorm = extra[2] as Float,
+            undoRedoFlags = extra[3] as Pair<Boolean, Boolean>
+        )
+    }
 
     private val searchAndNavFlow = combine(
         _searchQuery,
@@ -210,12 +242,21 @@ class ReaderViewModel(
         listOf(page, zoom, fit, mode, rot)
     }.combine(chromeFlagsFlow) { list, flags -> list to flags }
 
+    private val docSyncStatusFlow = combine(
+        syncCoordinator.observeDocument(docId),
+        syncCoordinator.observePendingCountForDocument(userId, docId),
+        syncCoordinator.observeLastErrorForDocument(userId, docId),
+        syncCoordinator.syncStatus
+    ) { doc, pendingForDoc, docError, globalStatus ->
+        computeDocumentSyncStatus(doc, pendingForDoc, docError, globalStatus)
+    }
+
     val uiState: StateFlow<ReaderUiState> = combine(
         syncCoordinator.observeDocument(docId),
         syncCoordinator.observeAnnotations(userId, docId),
         syncCoordinator.observeBookmarks(userId, docId),
         syncCoordinator.observePreferences(userId),
-        syncCoordinator.syncStatus,
+        docSyncStatusFlow,
         combine(_isLoadingPdf, _loadError, _textSelection, _selectedAnnotationId) { l, e, sel, annId ->
             listOf(l, e, sel, annId)
         },
@@ -229,20 +270,17 @@ class ReaderViewModel(
         @Suppress("UNCHECKED_CAST")
         val bookmarks = arr[2] as List<Bookmark>
         val prefs = arr[3] as ReadingPreferences
-        val syncStatus = arr[4] as SyncStatusUi
+        val docSyncStatus = arr[4] as SyncStatusUi
         @Suppress("UNCHECKED_CAST")
         val loadAndSel = arr[5] as List<Any?>
         @Suppress("UNCHECKED_CAST")
         val vpPair = arr[6] as Pair<List<Any>, ReaderChromeFlags>
-        @Suppress("UNCHECKED_CAST")
-        val toolPair = arr[7] as Pair<List<Any>, Triple<Float, Float, Pair<Boolean, Boolean>>>
+        val toolCfg = arr[7] as ToolConfigBundle
         @Suppress("UNCHECKED_CAST")
         val searchList = arr[8] as List<Any>
 
         val vp = vpPair.first
         val chromeFlags = vpPair.second
-        val tools = toolPair.first
-        val toolExtra = toolPair.second
 
         ReaderUiState(
             document = doc,
@@ -260,32 +298,123 @@ class ReaderViewModel(
             isToolsBarEnabled = chromeFlags.isToolsBarEnabled,
             pageSpacingDp = prefs.pageSpacingDp,
             isFullscreen = chromeFlags.isFullscreen,
-            activeTool = tools[0] as AnnotationTool,
-            penColorArgb = tools[1] as Long,
-            penWidthNorm = tools[2] as Float,
-            highlighterColorArgb = tools[3] as Long,
-            highlighterWidthNorm = tools[4] as Float,
-            highlighterOpacity = toolExtra.first,
-            eraserRadiusNorm = toolExtra.second,
+            activeTool = toolCfg.tool,
+            penColorArgb = toolCfg.penColorArgb,
+            penWidthNorm = toolCfg.penWidthNorm,
+            highlighterColorArgb = toolCfg.highlighterColorArgb,
+            highlighterWidthNorm = toolCfg.highlighterWidthNorm,
+            highlighterOpacity = toolCfg.highlighterOpacity,
+            eraserRadiusNorm = toolCfg.eraserRadiusNorm,
+            textNoteSizeNorm = toolCfg.textNoteSizeNorm,
             annotations = annotations,
             bookmarks = bookmarks,
             outline = searchList[4] as List<PdfOutlineItem>,
             textSelection = loadAndSel[2] as TextSelectionState?,
             selectedAnnotationId = loadAndSel[3] as String?,
-            canUndo = toolExtra.third.first,
-            canRedo = toolExtra.third.second,
+            canUndo = toolCfg.undoRedoFlags.first,
+            canRedo = toolCfg.undoRedoFlags.second,
             searchQuery = searchList[0] as String,
             isSearching = searchList[1] as Boolean,
             searchResults = searchList[2] as List<PdfSearchResult>,
             activeSearchIndex = searchList[3] as Int,
             extendedScreenOn = prefs.extendedScreenOn,
-            syncStatus = syncStatus
+            syncStatus = docSyncStatus
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000L),
         initialValue = ReaderUiState()
     )
+
+    private fun computeDocumentSyncStatus(
+        doc: PdfDoc?,
+        docPendingCount: Int,
+        docLastError: String?,
+        globalStatus: SyncStatusUi
+    ): SyncStatusUi {
+        if (doc == null) {
+            return globalStatus.copy(pendingCount = 0, lastError = null)
+        }
+        if (doc.syncPaused) {
+            return globalStatus.copy(
+                phase = SyncPhase.OFFLINE,
+                pendingCount = 0,
+                lastError = null,
+                isPaused = true,
+                isLocalOnly = false,
+                statusLabelOverride = "Paused"
+            )
+        }
+        if (doc.downloadState == DownloadState.UPLOADING || doc.downloadState == DownloadState.DOWNLOADING) {
+            return globalStatus.copy(
+                phase = SyncPhase.SYNCING,
+                pendingCount = docPendingCount.coerceAtLeast(1),
+                lastError = null,
+                isPaused = false,
+                isLocalOnly = false,
+                statusLabelOverride = if (doc.downloadState == DownloadState.UPLOADING) "Uploading…" else "Downloading…"
+            )
+        }
+        if (doc.driveFileId.isNullOrBlank() && docPendingCount == 0 && docLastError.isNullOrBlank()) {
+            return globalStatus.copy(
+                phase = SyncPhase.OFFLINE,
+                pendingCount = 0,
+                lastError = null,
+                isPaused = false,
+                isLocalOnly = true,
+                statusLabelOverride = "Local only"
+            )
+        }
+        if (!globalStatus.isOnline) {
+            return globalStatus.copy(
+                phase = SyncPhase.OFFLINE,
+                pendingCount = docPendingCount,
+                lastError = null,
+                isPaused = false,
+                isLocalOnly = doc.driveFileId.isNullOrBlank(),
+                statusLabelOverride = if (docPendingCount > 0) "Offline • $docPendingCount" else "Offline"
+            )
+        }
+        if (doc.downloadState == DownloadState.SYNC_ERROR || !docLastError.isNullOrBlank()) {
+            return globalStatus.copy(
+                phase = SyncPhase.SYNC_FAILED,
+                pendingCount = docPendingCount,
+                lastError = docLastError ?: globalStatus.lastError,
+                isPaused = false,
+                isLocalOnly = false,
+                statusLabelOverride = null
+            )
+        }
+        if (docPendingCount > 0) {
+            return if (globalStatus.phase == SyncPhase.SYNCING) {
+                globalStatus.copy(
+                    phase = SyncPhase.SYNCING,
+                    pendingCount = docPendingCount,
+                    lastError = null,
+                    isPaused = false,
+                    isLocalOnly = false,
+                    statusLabelOverride = null
+                )
+            } else {
+                globalStatus.copy(
+                    phase = SyncPhase.SYNCED,
+                    pendingCount = docPendingCount,
+                    lastError = null,
+                    isPaused = false,
+                    isLocalOnly = doc.driveFileId.isNullOrBlank(),
+                    statusLabelOverride = "Pending ($docPendingCount)"
+                )
+            }
+        }
+        return globalStatus.copy(
+            phase = SyncPhase.SYNCED,
+            pendingCount = 0,
+            lastError = null,
+            isPaused = false,
+            isLocalOnly = false,
+            statusLabelOverride = "Synced"
+        )
+    }
 
     init {
         syncCoordinator.acquireOpenDocument(userId, docId)
@@ -338,6 +467,14 @@ class ReaderViewModel(
                                 }
                                 renderSession = session
                                 textEngine = engine
+                                launch {
+                                    session.dimensionVersion.collect { v ->
+                                        _pageDimensionVersion.value = v
+                                    }
+                                }
+                                launch {
+                                    session.preloadAllPageDimensions()
+                                }
                                 val safePage = _currentPage.value.coerceIn(0, (session.pageCount - 1).coerceAtLeast(0))
                                 _currentPage.value = safePage
                                 _loadError.value = null
@@ -368,6 +505,7 @@ class ReaderViewModel(
     fun retryLoad() {
         renderSession?.close()
         renderSession = null
+        _pageDimensionVersion.value = 0
         loadDocument()
     }
 
@@ -486,6 +624,7 @@ class ReaderViewModel(
     fun setHighlighterWidth(norm: Float) { _highlighterWidthNorm.value = norm.coerceIn(0.008f, 0.06f) }
     fun setHighlighterOpacity(opacity: Float) { _highlighterOpacity.value = opacity.coerceIn(0.15f, 0.85f) }
     fun setEraserRadius(norm: Float) { _eraserRadiusNorm.value = norm.coerceIn(0.01f, 0.08f) }
+    fun setTextNoteSizeNorm(norm: Float) { _textNoteSizeNorm.value = norm.coerceIn(0.014f, 0.16f) }
 
     private fun persistProgress() {
         viewModelScope.launch {
@@ -683,15 +822,33 @@ class ReaderViewModel(
         normX: Float,
         normY: Float,
         text: String,
-        colorArgb: Long = _highlighterColorArgb.value,
-        images: List<String> = emptyList()
+        colorArgb: Long = if (isStickyPin) _highlighterColorArgb.value else _penColorArgb.value,
+        images: List<String> = emptyList(),
+        fontSizeNorm: Float? = null
     ) {
         val cleanImages = if (isStickyPin) images.filter { it.isNotBlank() } else emptyList()
         if (text.isBlank() && cleanImages.isEmpty()) return
-        val w = if (isStickyPin) 0.045f else 0.28f
-        val h = if (isStickyPin) 0.045f else 0.08f
-        val left = (normX - w / 2f).coerceIn(0f, 1f - w)
-        val top = (normY - h / 2f).coerceIn(0f, 1f - h)
+        val dim = getPageDimension(pageIndex)
+        val pageAspect = dim.heightPt.toFloat() / dim.widthPt.coerceAtLeast(1).toFloat()
+        val resolvedFontSize = if (isStickyPin) null else (fontSizeNorm ?: _textNoteSizeNorm.value).coerceIn(0.014f, 0.16f)
+        val w: Float
+        val h: Float
+        if (isStickyPin) {
+            w = 0.076f
+            h = (w / pageAspect.coerceAtLeast(0.4f)).coerceIn(0.03f, 0.22f)
+        } else {
+            val fs = resolvedFontSize ?: 0.032f
+            val lines = text.trim().split('\n')
+            val maxChars = lines.maxOfOrNull { it.length } ?: 8
+            w = (maxChars * fs * 0.62f + 0.06f).coerceIn(0.18f, 0.72f)
+            val usableW = (w - 0.04f).coerceAtLeast(0.08f)
+            val estLines = lines.sumOf { line ->
+                ((line.length * fs * 0.60f) / usableW).toInt() + 1
+            }.coerceAtLeast(1)
+            h = ((estLines * fs * 1.42f + 0.03f) / pageAspect.coerceAtLeast(0.4f)).coerceIn(0.05f, 0.55f)
+        }
+        val left = (normX - w / 2f).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+        val top = (normY - h / 2f).coerceIn(0f, (1f - h).coerceAtLeast(0f))
         val ann = PdfAnnotation(
             id = UUID.randomUUID().toString(),
             documentId = docId,
@@ -701,7 +858,11 @@ class ReaderViewModel(
             colorArgb = colorArgb,
             strokeWidthNorm = 0.003f,
             opacity = 1.0f,
-            payload = AnnotationPayload(bounds = NormRect(left, top, left + w, top + h), images = cleanImages),
+            payload = AnnotationPayload(
+                bounds = NormRect(left, top, (left + w).coerceAtMost(1f), (top + h).coerceAtMost(1f)),
+                images = cleanImages,
+                fontSizeNorm = resolvedFontSize
+            ),
             textContent = text.trim(),
             updatedByDeviceId = syncCoordinator.currentDeviceId
         )
@@ -759,20 +920,83 @@ class ReaderViewModel(
     }
 
     fun resizeAnnotation(before: PdfAnnotation, newBounds: NormRect) {
-        val resized = before.copy(payload = before.payload.resized(newBounds))
+        val resizedPayload = if (before.type == AnnotationType.TEXT_NOTE) {
+            val oldBox = before.payload.boundingBox()
+            val rot = _rotationDegrees.value
+            val oldVisualH = if (rot % 180 == 0) oldBox.height else oldBox.width
+            val newVisualH = if (rot % 180 == 0) newBounds.height else newBounds.width
+            val hRatio = newVisualH / oldVisualH.coerceAtLeast(0.01f)
+            val baseFs = before.payload.fontSizeNorm ?: 0.032f
+            val nextFs = (baseFs * hRatio).coerceIn(0.014f, 0.16f)
+            before.payload.resized(newBounds).copy(fontSizeNorm = nextFs)
+        } else {
+            before.payload.resized(newBounds)
+        }
+        val resized = before.copy(payload = resizedPayload)
         updateAnnotationWithUndo(before, resized)
+    }
+
+    fun stepAnnotationSize(before: PdfAnnotation, increase: Boolean) {
+        val factor = if (increase) 1.20f else 0.833f
+        val oldBox = before.payload.boundingBox()
+        when (before.type) {
+            AnnotationType.TEXT_NOTE -> {
+                val baseFs = before.payload.fontSizeNorm ?: 0.032f
+                val nextFs = (baseFs * factor).coerceIn(0.014f, 0.16f)
+                val actualRatio = nextFs / baseFs.coerceAtLeast(0.001f)
+                val nextW = (oldBox.width * actualRatio).coerceIn(0.08f, (1f - oldBox.left).coerceAtLeast(0.08f))
+                val nextH = (oldBox.height * actualRatio).coerceIn(0.03f, (1f - oldBox.top).coerceAtLeast(0.03f))
+                val newBounds = NormRect(
+                    left = oldBox.left,
+                    top = oldBox.top,
+                    right = (oldBox.left + nextW).coerceAtMost(1f),
+                    bottom = (oldBox.top + nextH).coerceAtMost(1f)
+                )
+                val updated = before.copy(payload = before.payload.resized(newBounds).copy(fontSizeNorm = nextFs))
+                updateAnnotationWithUndo(before, updated)
+            }
+            AnnotationType.STICKY_NOTE -> {
+                val nextW = (oldBox.width * factor).coerceIn(0.04f, 0.36f)
+                val nextH = (oldBox.height * factor).coerceIn(0.03f, 0.36f)
+                val newBounds = NormRect(
+                    left = oldBox.left,
+                    top = oldBox.top,
+                    right = (oldBox.left + nextW).coerceAtMost(1f),
+                    bottom = (oldBox.top + nextH).coerceAtMost(1f)
+                )
+                val updated = before.copy(payload = before.payload.resized(newBounds))
+                updateAnnotationWithUndo(before, updated)
+            }
+            else -> Unit
+        }
     }
 
     fun updateAnnotationStyleOrText(
         before: PdfAnnotation,
         colorArgb: Long = before.colorArgb,
         textContent: String? = before.textContent,
-        images: List<String>? = null
+        images: List<String>? = null,
+        fontSizeNorm: Float? = null
     ) {
-        val nextPayload = if (images != null) {
+        var nextPayload = if (images != null) {
             before.payload.copy(images = images.filter { it.isNotBlank() })
         } else {
             before.payload
+        }
+        if (before.type == AnnotationType.TEXT_NOTE && fontSizeNorm != null) {
+            val clampedFs = fontSizeNorm.coerceIn(0.014f, 0.16f)
+            val prevFs = before.payload.fontSizeNorm ?: 0.032f
+            val ratio = clampedFs / prevFs.coerceAtLeast(0.001f)
+            val oldBox = nextPayload.boundingBox()
+            val newW = (oldBox.width * ratio).coerceIn(0.12f, (1f - oldBox.left).coerceAtLeast(0.12f))
+            val newH = (oldBox.height * ratio).coerceIn(0.04f, (1f - oldBox.top).coerceAtLeast(0.04f))
+            val scaledBounds = NormRect(
+                left = oldBox.left,
+                top = oldBox.top,
+                right = (oldBox.left + newW).coerceAtMost(1f),
+                bottom = (oldBox.top + newH).coerceAtMost(1f)
+            )
+            nextPayload = nextPayload.resized(scaledBounds).copy(fontSizeNorm = clampedFs)
         }
         val updated = before.copy(
             colorArgb = colorArgb,

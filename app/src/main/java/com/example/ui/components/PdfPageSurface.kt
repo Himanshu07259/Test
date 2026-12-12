@@ -12,11 +12,13 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.StickyNote2
 import androidx.compose.material3.CircularProgressIndicator
@@ -142,6 +144,23 @@ fun PdfPageSurface(
         }
         value = renderPage(pageIndex, targetRenderWidthPx)
     }
+    val effectiveWidthPx = pageWidthPx.coerceAtLeast(1)
+    val effectiveHeightPx = remember(pageWidthPx, pageHeightPx, pageBitmap) {
+        val bmp = pageBitmap
+        if (bmp != null && bmp.width > 0 && bmp.height > 0 && pageWidthPx > 0) {
+            val bmpAspect = bmp.height.toFloat() / bmp.width.toFloat()
+            val propAspect = pageHeightPx.toFloat() / pageWidthPx.coerceAtLeast(1).toFloat()
+            if (kotlin.math.abs(bmpAspect - propAspect) > 0.02f) {
+                (pageWidthPx * bmpAspect).roundToInt().coerceAtLeast(120)
+            } else {
+                pageHeightPx.coerceAtLeast(1)
+            }
+        } else {
+            pageHeightPx.coerceAtLeast(1)
+        }
+    }
+    val effectiveWidthDp = with(density) { effectiveWidthPx.toDp() }
+    val effectiveHeightDp = with(density) { effectiveHeightPx.toDp() }
     var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val liveStrokePoints = remember { mutableStateListOf<NormPoint>() }
@@ -224,8 +243,8 @@ fun PdfPageSurface(
 
     Box(
         modifier = modifier
-            .width(widthDp)
-            .height(heightDp)
+            .width(effectiveWidthDp)
+            .height(effectiveHeightDp)
             .onGloballyPositioned { boxCoords = it }
             .shadow(3.dp, MaterialTheme.shapes.small)
             .background(pageBackgroundColor)
@@ -282,24 +301,14 @@ fun PdfPageSurface(
                             )
                         )
                     }
-                    // Subtle faint ghost at initial position during active drag
-                    if (draggingTrailNorm.isNotEmpty()) {
-                        drawSavedAnnotation(
-                            ann = ann.copy(opacity = (ann.opacity * 0.25f).coerceAtLeast(0.08f)),
-                            rotationDegrees = rotationDegrees,
-                            isSelected = false
-                        )
-                    }
                     drawSavedAnnotation(
                         ann = ann.copy(payload = activeDragPayload),
-                        rotationDegrees = rotationDegrees,
-                        isSelected = true
+                        rotationDegrees = rotationDegrees
                     )
                 } else {
                     drawSavedAnnotation(
                         ann = ann,
-                        rotationDegrees = rotationDegrees,
-                        isSelected = ann.id == selectedAnnotationId
+                        rotationDegrees = rotationDegrees
                     )
                 }
             }
@@ -373,6 +382,8 @@ fun PdfPageSurface(
         }
 
         // Inline Text Notes & Sticky Note Pins (interactive overlays)
+        val stickyMinPx = with(density) { 18.dp.toPx() }
+        val stickyMaxPx = with(density) { 140.dp.toPx() }
         annotations.filter {
             !it.deleted && (it.type == AnnotationType.STICKY_NOTE || it.type == AnnotationType.TEXT_NOTE)
         }.forEach { noteAnn ->
@@ -382,12 +393,18 @@ fun PdfPageSurface(
                 noteAnn.payload
             }
             val bounds = rotateRect(livePayload.boundingBox(), rotationDegrees)
-            val xPx = (bounds.left * pageWidthPx).roundToInt()
-            val yPx = (bounds.top * pageHeightPx).roundToInt()
+            val xPx = (bounds.left * effectiveWidthPx).roundToInt()
+            val yPx = (bounds.top * effectiveHeightPx).roundToInt()
             if (noteAnn.type == AnnotationType.STICKY_NOTE) {
                 val isDraggingThis = noteAnn.id == draggingAnnId
                 val isHoldingThis = noteAnn.id == holdingStickyNoteId && holdingStickyProgress > 0.06f
                 val ringColor = MaterialTheme.colorScheme.primary
+                val pinSizePx = stickyVisualSizePx(bounds, effectiveWidthPx, effectiveHeightPx, stickyMinPx, stickyMaxPx)
+                val pinSizeDp = with(density) { pinSizePx.toDp() }
+                val ringSizeDp = pinSizeDp + 12.dp
+                val containerSizeDp = pinSizeDp + 16.dp
+                val iconSizeDp = (pinSizeDp * 0.54f).coerceAtLeast(10.dp)
+                val dotSizeDp = (pinSizeDp * 0.30f).coerceIn(7.dp, 16.dp)
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -395,10 +412,10 @@ fun PdfPageSurface(
                             val padPx = with(density) { 8.dp.roundToPx() }
                             IntOffset(xPx - padPx, yPx - padPx)
                         }
-                        .size(46.dp)
+                        .size(containerSizeDp)
                 ) {
                     if (isHoldingThis) {
-                        Canvas(modifier = Modifier.size(42.dp)) {
+                        Canvas(modifier = Modifier.size(ringSizeDp)) {
                             val strokeW = 3.dp.toPx()
                             drawArc(
                                 color = ringColor.copy(alpha = 0.25f),
@@ -418,9 +435,9 @@ fun PdfPageSurface(
                     }
                     Box(
                         modifier = Modifier
-                            .size(30.dp)
+                            .size(pinSizeDp)
                             .graphicsLayer {
-                                val s = if (isDraggingThis) 1.24f else if (isHoldingThis) 1.08f else 1f
+                                val s = if (isDraggingThis) 1.18f else if (isHoldingThis) 1.06f else 1f
                                 scaleX = s
                                 scaleY = s
                             }
@@ -446,7 +463,7 @@ fun PdfPageSurface(
                                         "Sticky note"
                                     },
                                     tint = Color(0xFF1F1B16),
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(iconSizeDp)
                                 )
                             }
                         }
@@ -454,7 +471,7 @@ fun PdfPageSurface(
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .size(9.dp)
+                                    .size(dotSizeDp)
                                     .background(ringColor, CircleShape)
                                     .border(1.dp, Color.White, CircleShape)
                             )
@@ -463,22 +480,73 @@ fun PdfPageSurface(
                 }
             } else {
                 val isDarkPage = colorMode == ReaderColorMode.NIGHT || colorMode == ReaderColorMode.NIGHT_CONTRAST
-                val boxW = with(density) { (bounds.width * pageWidthPx).coerceAtLeast(80f).toDp() }
+                val isSelectedOrDragging = noteAnn.id == selectedAnnotationId || noteAnn.id == draggingAnnId
+                val boxW = with(density) { (bounds.width * effectiveWidthPx).coerceAtLeast(36f).toDp() }
+                val boxH = with(density) { (bounds.height * effectiveHeightPx).coerceAtLeast(22f).toDp() }
+                val fontNorm = livePayload.fontSizeNorm ?: 0.032f
+                val refPx = minOf(effectiveWidthPx, effectiveHeightPx).coerceAtLeast(120)
+                val fontSp = with(density) { (fontNorm * refPx).coerceIn(10f, 220f).toSp() }
                 Surface(
-                    onClick = { onTapExistingAnnotation(noteAnn) },
-                    shape = MaterialTheme.shapes.small,
-                    color = Color(noteAnn.colorArgb).copy(alpha = if (isDarkPage) 0.28f else 0.18f),
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color(noteAnn.colorArgb).copy(alpha = if (isDarkPage) 0.24f else 0.14f),
                     modifier = Modifier
                         .offset { IntOffset(xPx, yPx) }
                         .width(boxW)
-                        .border(1.dp, Color(noteAnn.colorArgb).copy(alpha = 0.7f), MaterialTheme.shapes.small)
+                        .heightIn(min = boxH)
+                        .border(
+                            width = if (isSelectedOrDragging) 1.4.dp else 0.75.dp,
+                            color = Color(noteAnn.colorArgb).copy(alpha = if (isSelectedOrDragging) 0.92f else 0.55f),
+                            shape = RoundedCornerShape(6.dp)
+                        )
                 ) {
                     Text(
                         text = noteAnn.textContent.orEmpty(),
                         color = if (isDarkPage) Color(0xFFF3F4F6) else Color(0xFF1F1B16),
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp,
+                        fontSize = fontSp,
+                        lineHeight = fontSp * 1.24f,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+
+        // Top selection outline + resize handle layer (always visible above text/sticky notes)
+        val selectedOrDraggedAnn = remember(annotations, selectedAnnotationId, draggingAnnId, draggingPayload) {
+            val targetId = draggingAnnId ?: selectedAnnotationId
+            val base = targetId?.let { id -> annotations.firstOrNull { it.id == id && !it.deleted } }
+            if (base != null && base.id == draggingAnnId && draggingPayload != null) {
+                base.copy(payload = draggingPayload!!)
+            } else {
+                base
+            }
+        }
+        if (selectedOrDraggedAnn != null) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val (l, t, w, h) = selectionBoxPx(
+                    ann = selectedOrDraggedAnn,
+                    canvasW = size.width,
+                    canvasH = size.height,
+                    rotationDegrees = rotationDegrees,
+                    stickyMinPx = stickyMinPx,
+                    stickyMaxPx = stickyMaxPx
+                )
+                drawRoundRect(
+                    color = Color(0xFFB45309),
+                    topLeft = Offset(l, t),
+                    size = Size(w, h),
+                    cornerRadius = CornerRadius(6f, 6f),
+                    style = Stroke(width = 2.5f)
+                )
+                if (isResizableAnnotation(selectedOrDraggedAnn.type)) {
+                    drawCircle(
+                        color = Color.White,
+                        radius = 11f,
+                        center = Offset(l + w, t + h)
+                    )
+                    drawCircle(
+                        color = Color(0xFFB45309),
+                        radius = 8f,
+                        center = Offset(l + w, t + h)
                     )
                 }
             }
@@ -692,6 +760,16 @@ fun PdfPageSurface(
                                     ),
                                     rotationDegrees
                                 )
+                                if (!isSticky) {
+                                    val hitExisting = currentAnnotations.lastOrNull { ann ->
+                                        !ann.deleted && ann.type == AnnotationType.TEXT_NOTE &&
+                                            ann.payload.boundingBox().contains(pt.x, pt.y, 0.015f)
+                                    }
+                                    if (hitExisting != null) {
+                                        currentOnTapExistingAnnotation(hitExisting)
+                                        return@detectTapGestures
+                                    }
+                                }
                                 currentOnTapPlaceNote(isSticky, pt.x, pt.y)
                             }
                         }
@@ -699,7 +777,8 @@ fun PdfPageSurface(
             }
 
             AnnotationTool.SELECT_MOVE -> {
-                val handleHitRadiusPx = with(density) { 22.dp.toPx() }
+                val handleHitRadiusPx = with(density) { 26.dp.toPx() }
+                val smallHandleDirectHitPx = with(density) { 15.dp.toPx() }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -716,20 +795,25 @@ fun PdfPageSurface(
                                     rotationDegrees
                                 )
 
-                                // Only trigger resize if grabbing the visible corner handle of an ALREADY-selected resizable annotation
+                                // Trigger resize if grabbing the visible corner handle of an ALREADY-selected resizable annotation
                                 val alreadySelected = currentSelectedAnnotationId?.let { selId ->
                                     currentAnnotations.firstOrNull { it.id == selId && !it.deleted }
                                 }
                                 var isResizing = false
                                 val target = if (alreadySelected != null && isResizableAnnotation(alreadySelected.type)) {
-                                    val rotBox = rotateRect(alreadySelected.payload.boundingBox(), rotationDegrees)
-                                    val l = (rotBox.left * safeW - 6f).coerceAtLeast(0f)
-                                    val t = (rotBox.top * safeH - 6f).coerceAtLeast(0f)
-                                    val w = (rotBox.width * safeW + 12f).coerceAtLeast(24f)
-                                    val h = (rotBox.height * safeH + 12f).coerceAtLeast(24f)
+                                    val (l, t, w, h) = selectionBoxPx(
+                                        ann = alreadySelected,
+                                        canvasW = safeW,
+                                        canvasH = safeH,
+                                        rotationDegrees = rotationDegrees,
+                                        stickyMinPx = stickyMinPx,
+                                        stickyMaxPx = stickyMaxPx
+                                    )
                                     val distToHandle = kotlin.math.hypot(down.position.x - (l + w), down.position.y - (t + h))
                                     val distToCenter = kotlin.math.hypot(down.position.x - (l + w / 2f), down.position.y - (t + h / 2f))
-                                    if (distToHandle <= handleHitRadiusPx && distToHandle < distToCenter * 0.85f) {
+                                    if (distToHandle <= handleHitRadiusPx &&
+                                        (distToHandle <= smallHandleDirectHitPx || distToHandle < distToCenter * 0.92f)
+                                    ) {
                                         isResizing = true
                                         alreadySelected
                                     } else {
@@ -740,7 +824,7 @@ fun PdfPageSurface(
                                 }
 
                                 down.consume()
-                                if (target != null && target.type != AnnotationType.STICKY_NOTE) {
+                                if (target != null) {
                                     val origPayload = target.payload
                                     val origBox = origPayload.boundingBox()
                                     val origRotBox = rotateRect(origBox, rotationDegrees)
@@ -776,17 +860,41 @@ fun PdfPageSurface(
                                             rotationDegrees
                                         )
                                         if (isResizing) {
-                                            val dxRot = (ch.position.x - down.position.x) / safeW
-                                            val dyRot = (ch.position.y - down.position.y) / safeH
+                                            val dxPx = ch.position.x - down.position.x
+                                            val dyPx = ch.position.y - down.position.y
+                                            val dxRot = dxPx / safeW
+                                            val dyRot = dyPx / safeH
                                             if (kotlin.math.hypot(dxRot, dyRot) > 0.003f) {
                                                 hasMoved = true
-                                                val newRotBox = origRotBox.copy(
-                                                    right = (origRotBox.right + dxRot).coerceIn(origRotBox.left + 0.03f, 1f),
-                                                    bottom = (origRotBox.bottom + dyRot).coerceIn(origRotBox.top + 0.025f, 1f)
-                                                )
+                                                val newRotBox = if (target.type == AnnotationType.STICKY_NOTE) {
+                                                    val origSidePx = maxOf(origRotBox.width * safeW, origRotBox.height * safeH)
+                                                    val maxSidePx = minOf(
+                                                        stickyMaxPx,
+                                                        (1f - origRotBox.left) * safeW,
+                                                        (1f - origRotBox.top) * safeH
+                                                    ).coerceAtLeast(stickyMinPx)
+                                                    val deltaPx = if (kotlin.math.abs(dxPx) >= kotlin.math.abs(dyPx)) dxPx else dyPx
+                                                    val targetSidePx = (origSidePx + deltaPx).coerceIn(stickyMinPx, maxSidePx)
+                                                    origRotBox.copy(
+                                                        right = (origRotBox.left + targetSidePx / safeW).coerceIn(origRotBox.left + 0.02f, 1f),
+                                                        bottom = (origRotBox.top + targetSidePx / safeH).coerceIn(origRotBox.top + 0.02f, 1f)
+                                                    )
+                                                } else {
+                                                    origRotBox.copy(
+                                                        right = (origRotBox.right + dxRot).coerceIn(origRotBox.left + 0.03f, 1f),
+                                                        bottom = (origRotBox.bottom + dyRot).coerceIn(origRotBox.top + 0.025f, 1f)
+                                                    )
+                                                }
                                                 val unrotBounds = unrotateRect(newRotBox, rotationDegrees)
                                                 finalResizeBounds = unrotBounds
-                                                draggingPayload = origPayload.resized(unrotBounds)
+                                                draggingPayload = if (target.type == AnnotationType.TEXT_NOTE) {
+                                                    val baseFs = origPayload.fontSizeNorm ?: 0.032f
+                                                    val hRatio = newRotBox.height / origRotBox.height.coerceAtLeast(0.01f)
+                                                    val nextFs = (baseFs * hRatio).coerceIn(0.014f, 0.16f)
+                                                    origPayload.resized(unrotBounds).copy(fontSizeNorm = nextFs)
+                                                } else {
+                                                    origPayload.resized(unrotBounds)
+                                                }
                                             }
                                         } else {
                                             totalDxUnrot = curUnrot.x - downUnrot.x
@@ -827,25 +935,27 @@ fun PdfPageSurface(
             }
         }
 
-        // Sticky note tap-to-open & 3-second hold-to-move touch sensors (fixed to original coordinates to avoid drag jitter)
+        // Sticky note tap-to-open & 1.5-second hold-to-move touch sensors (disabled in SELECT_MOVE so selection & resize work directly)
         if (activeTool == AnnotationTool.READ_PAN ||
-            activeTool == AnnotationTool.SELECT_MOVE ||
             activeTool == AnnotationTool.STICKY_NOTE
         ) {
             val sensorPadPx = with(density) { 8.dp.roundToPx() }
             annotations.filter { !it.deleted && it.type == AnnotationType.STICKY_NOTE }.forEach { noteAnn ->
                 val origBounds = rotateRect(noteAnn.payload.boundingBox(), rotationDegrees)
-                val sensorLeftPx = (origBounds.left * pageWidthPx).roundToInt() - sensorPadPx
-                val sensorTopPx = (origBounds.top * pageHeightPx).roundToInt() - sensorPadPx
+                val pinSizePx = stickyVisualSizePx(origBounds, effectiveWidthPx, effectiveHeightPx, stickyMinPx, stickyMaxPx)
+                val pinSizeDp = with(density) { pinSizePx.toDp() }
+                val sensorSizeDp = maxOf(46.dp, pinSizeDp + 16.dp)
+                val sensorLeftPx = (origBounds.left * effectiveWidthPx).roundToInt() - sensorPadPx
+                val sensorTopPx = (origBounds.top * effectiveHeightPx).roundToInt() - sensorPadPx
                 Box(
                     modifier = Modifier
                         .offset { IntOffset(sensorLeftPx, sensorTopPx) }
-                        .size(46.dp)
+                        .size(sensorSizeDp)
                         .testTag("sticky_note_pin_${noteAnn.id}")
-                        .pointerInput(noteAnn.id, noteAnn.version, pageWidthPx, pageHeightPx, rotationDegrees) {
+                        .pointerInput(noteAnn.id, noteAnn.version, effectiveWidthPx, effectiveHeightPx, rotationDegrees) {
                             val holdSlopPx = (viewConfiguration.touchSlop * 1.6f).coerceAtLeast(24f)
-                            val safeW = pageWidthPx.coerceAtLeast(1).toFloat()
-                            val safeH = pageHeightPx.coerceAtLeast(1).toFloat()
+                            val safeW = effectiveWidthPx.coerceAtLeast(1).toFloat()
+                            val safeH = effectiveHeightPx.coerceAtLeast(1).toFloat()
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 val currentNote = currentAnnotations.firstOrNull {
@@ -990,26 +1100,26 @@ fun PdfPageSurface(
             val endXNorm = if (reversed) endRot.left else endRot.right
 
             SelectionHandlePin(
-                xPx = (startXNorm * pageWidthPx).roundToInt(),
-                yPx = (startRot.bottom * pageHeightPx).roundToInt(),
+                xPx = (startXNorm * effectiveWidthPx).roundToInt(),
+                yPx = (startRot.bottom * effectiveHeightPx).roundToInt(),
                 tag = "selection_handle_start",
                 onDragStart = { onDragStartSelectionHandle(true) },
                 onDragToPagePx = { pageX, pageY ->
-                    val curX = (pageX / pageWidthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    val curY = (pageY / pageHeightPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val curX = (pageX / effectiveWidthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val curY = (pageY / effectiveHeightPx.coerceAtLeast(1)).coerceIn(0f, 1f)
                     val unrot = unrotateNormalizedPoint(NormPoint(curX, curY), rotationDegrees)
                     onUpdateSelectionHandle(true, unrot.x, unrot.y)
                 },
                 onDragEnd = onDragEndSelectionHandle
             )
             SelectionHandlePin(
-                xPx = (endXNorm * pageWidthPx).roundToInt(),
-                yPx = (endRot.bottom * pageHeightPx).roundToInt(),
+                xPx = (endXNorm * effectiveWidthPx).roundToInt(),
+                yPx = (endRot.bottom * effectiveHeightPx).roundToInt(),
                 tag = "selection_handle_end",
                 onDragStart = { onDragStartSelectionHandle(false) },
                 onDragToPagePx = { pageX, pageY ->
-                    val curX = (pageX / pageWidthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    val curY = (pageY / pageHeightPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val curX = (pageX / effectiveWidthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val curY = (pageY / effectiveHeightPx.coerceAtLeast(1)).coerceIn(0f, 1f)
                     val unrot = unrotateNormalizedPoint(NormPoint(curX, curY), rotationDegrees)
                     onUpdateSelectionHandle(false, unrot.x, unrot.y)
                 },
@@ -1083,7 +1193,44 @@ private fun SelectionHandlePin(
 }
 
 private fun isResizableAnnotation(type: AnnotationType): Boolean =
-    type != AnnotationType.STICKY_NOTE && !type.isTextMarkup
+    !type.isTextMarkup
+
+private fun stickyVisualSizePx(
+    rotatedBounds: NormRect,
+    canvasW: Number,
+    canvasH: Number,
+    minPx: Float,
+    maxPx: Float
+): Float = maxOf(
+    rotatedBounds.width * canvasW.toFloat(),
+    rotatedBounds.height * canvasH.toFloat()
+).coerceIn(minPx, maxPx)
+
+private data class SelectionBoxCoords(val l: Float, val t: Float, val w: Float, val h: Float)
+
+private fun selectionBoxPx(
+    ann: PdfAnnotation,
+    canvasW: Float,
+    canvasH: Float,
+    rotationDegrees: Int,
+    stickyMinPx: Float,
+    stickyMaxPx: Float
+): SelectionBoxCoords {
+    val box = rotateRect(ann.payload.boundingBox(), rotationDegrees)
+    val l = (box.left * canvasW - 6f).coerceAtLeast(0f)
+    val t = (box.top * canvasH - 6f).coerceAtLeast(0f)
+    val rawW: Float
+    val rawH: Float
+    if (ann.type == AnnotationType.STICKY_NOTE) {
+        val side = stickyVisualSizePx(box, canvasW, canvasH, stickyMinPx, stickyMaxPx)
+        rawW = side + 12f
+        rawH = side + 12f
+    } else {
+        rawW = (box.width * canvasW + 12f).coerceAtLeast(24f)
+        rawH = (box.height * canvasH + 12f).coerceAtLeast(24f)
+    }
+    return SelectionBoxCoords(l, t, rawW, rawH)
+}
 
 private fun rotateRect(rect: NormRect, rotationDegrees: Int): NormRect {
     val p1 = rotateNormalizedPoint(NormPoint(rect.left, rect.top), rotationDegrees)
@@ -1109,8 +1256,7 @@ private fun unrotateRect(rect: NormRect, rotationDegrees: Int): NormRect {
 
 private fun DrawScope.drawSavedAnnotation(
     ann: PdfAnnotation,
-    rotationDegrees: Int,
-    isSelected: Boolean
+    rotationDegrees: Int
 ) {
     val baseColor = Color(ann.colorArgb).copy(alpha = ann.opacity.coerceIn(0.05f, 1f))
     val strokeW = (ann.strokeWidthNorm * size.width).coerceAtLeast(2f)
@@ -1200,33 +1346,6 @@ private fun DrawScope.drawSavedAnnotation(
             )
         }
         AnnotationType.TEXT_NOTE, AnnotationType.STICKY_NOTE -> Unit
-    }
-
-    if (isSelected) {
-        val box = rotateRect(ann.payload.boundingBox(), rotationDegrees)
-        val l = (box.left * size.width - 6f).coerceAtLeast(0f)
-        val t = (box.top * size.height - 6f).coerceAtLeast(0f)
-        val w = (box.width * size.width + 12f).coerceAtLeast(24f)
-        val h = (box.height * size.height + 12f).coerceAtLeast(24f)
-        drawRoundRect(
-            color = Color(0xFFB45309),
-            topLeft = Offset(l, t),
-            size = Size(w, h),
-            cornerRadius = CornerRadius(6f, 6f),
-            style = Stroke(width = 2.5f)
-        )
-        if (isResizableAnnotation(ann.type)) {
-            drawCircle(
-                color = Color.White,
-                radius = 10f,
-                center = Offset(l + w, t + h)
-            )
-            drawCircle(
-                color = Color(0xFFB45309),
-                radius = 7.5f,
-                center = Offset(l + w, t + h)
-            )
-        }
     }
 }
 

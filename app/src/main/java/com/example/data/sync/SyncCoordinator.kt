@@ -246,6 +246,12 @@ class SyncCoordinator(
     fun observePendingDocumentIds(userId: String): Flow<Set<String>> =
         outboxDao.observePendingDocumentIds(userId).map { it.toSet() }
 
+    fun observePendingCountForDocument(userId: String, docId: String): Flow<Int> =
+        outboxDao.observePendingCountForDocument(userId, docId)
+
+    fun observeLastErrorForDocument(userId: String, docId: String): Flow<String?> =
+        outboxDao.observeLastErrorForDocument(userId, docId)
+
     fun acquireSession(userId: String) {
         synchronized(listenerLock) {
             if (activeUserId != userId) {

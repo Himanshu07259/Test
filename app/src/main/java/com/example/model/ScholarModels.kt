@@ -101,7 +101,10 @@ data class SyncStatusUi(
     val lastError: String? = null,
     val driveAuthorized: Boolean = false,
     val isOnline: Boolean = true,
-    val driveStorageQuota: DriveStorageQuota? = null
+    val driveStorageQuota: DriveStorageQuota? = null,
+    val isPaused: Boolean = false,
+    val isLocalOnly: Boolean = false,
+    val statusLabelOverride: String? = null
 )
 
 data class NormPoint(
@@ -139,7 +142,8 @@ data class AnnotationPayload(
     val start: NormPoint? = null,
     val end: NormPoint? = null,
     val bounds: NormRect? = null,
-    val images: List<String> = emptyList()
+    val images: List<String> = emptyList(),
+    val fontSizeNorm: Float? = null
 ) {
     fun boundingBox(): NormRect {
         bounds?.let { return it }
@@ -291,6 +295,9 @@ object AnnotationPayloadCodec {
             }
             if (arr.length() > 0) obj.put("img", arr)
         }
+        payload.fontSizeNorm?.let { fs ->
+            obj.put("fs", fs.toDouble())
+        }
         return obj.toString()
     }
 
@@ -346,7 +353,12 @@ object AnnotationPayloadCodec {
                     if (value.isNotBlank()) images.add(value)
                 }
             }
-            AnnotationPayload(points, rects, start, end, bounds, images)
+            val fontSizeNorm = if (obj.has("fs")) {
+                obj.optDouble("fs", 0.0).toFloat().takeIf { it > 0f }
+            } else {
+                null
+            }
+            AnnotationPayload(points, rects, start, end, bounds, images, fontSizeNorm)
         } catch (_: Exception) {
             AnnotationPayload()
         }

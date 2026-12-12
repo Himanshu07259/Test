@@ -4,6 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,14 +22,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FilterNone
 import androidx.compose.material.icons.filled.FolderSpecial
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Sync
@@ -59,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.ConnectedDevice
@@ -67,6 +71,10 @@ import com.example.model.ReadingPreferences
 import com.example.model.ScrollMode
 import com.example.model.SyncPhase
 import com.example.model.SyncStatusUi
+import com.example.ui.theme.ScholarAppTheme
+import com.example.ui.theme.ThemeAppearanceMode
+import com.example.ui.theme.colorScheme
+import com.example.ui.theme.resolveDarkTheme
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -92,15 +100,19 @@ fun SyncStatusPill(
         SyncPhase.OFFLINE -> MaterialTheme.colorScheme.onSurfaceVariant
         SyncPhase.SYNC_FAILED -> MaterialTheme.colorScheme.onErrorContainer
     }
-    val label = when (syncStatus.phase) {
-        SyncPhase.SYNCED -> when {
-            !syncStatus.driveAuthorized && syncStatus.pendingCount > 0 -> "Notes Synced"
-            syncStatus.pendingCount > 0 -> "Synced (${syncStatus.pendingCount})"
-            else -> "Synced"
+    val label = syncStatus.statusLabelOverride ?: when {
+        syncStatus.isPaused -> "Paused"
+        syncStatus.isLocalOnly -> "Local only"
+        else -> when (syncStatus.phase) {
+            SyncPhase.SYNCED -> when {
+                !syncStatus.driveAuthorized && syncStatus.pendingCount > 0 -> "Notes Synced"
+                syncStatus.pendingCount > 0 -> "Synced (${syncStatus.pendingCount})"
+                else -> "Synced"
+            }
+            SyncPhase.SYNCING -> "Syncing…"
+            SyncPhase.OFFLINE -> if (syncStatus.pendingCount > 0) "Offline • ${syncStatus.pendingCount}" else "Offline"
+            SyncPhase.SYNC_FAILED -> "Sync issue"
         }
-        SyncPhase.SYNCING -> "Syncing…"
-        SyncPhase.OFFLINE -> if (syncStatus.pendingCount > 0) "Offline • ${syncStatus.pendingCount}" else "Offline"
-        SyncPhase.SYNC_FAILED -> "Sync issue"
     }
 
     Surface(
@@ -116,15 +128,29 @@ fun SyncStatusPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            when (syncStatus.phase) {
-                SyncPhase.SYNCED -> Icon(Icons.Filled.CloudDone, "Synced", tint = fgColor, modifier = Modifier.size(16.dp))
-                SyncPhase.SYNCING -> CircularProgressIndicator(
-                    modifier = Modifier.size(14.dp),
-                    strokeWidth = 2.dp,
-                    color = fgColor
+            when {
+                syncStatus.isPaused -> Icon(
+                    Icons.Filled.PauseCircleOutline,
+                    "Sync paused",
+                    tint = fgColor,
+                    modifier = Modifier.size(16.dp)
                 )
-                SyncPhase.OFFLINE -> Icon(Icons.Filled.CloudOff, "Offline", tint = fgColor, modifier = Modifier.size(16.dp))
-                SyncPhase.SYNC_FAILED -> Icon(Icons.Filled.ErrorOutline, "Sync failed", tint = fgColor, modifier = Modifier.size(16.dp))
+                syncStatus.isLocalOnly -> Icon(
+                    Icons.Filled.Smartphone,
+                    "Local only",
+                    tint = fgColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                else -> when (syncStatus.phase) {
+                    SyncPhase.SYNCED -> Icon(Icons.Filled.CloudDone, "Synced", tint = fgColor, modifier = Modifier.size(16.dp))
+                    SyncPhase.SYNCING -> CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = fgColor
+                    )
+                    SyncPhase.OFFLINE -> Icon(Icons.Filled.CloudOff, "Offline", tint = fgColor, modifier = Modifier.size(16.dp))
+                    SyncPhase.SYNC_FAILED -> Icon(Icons.Filled.ErrorOutline, "Sync failed", tint = fgColor, modifier = Modifier.size(16.dp))
+                }
             }
             Text(
                 text = label,
@@ -142,6 +168,8 @@ fun SyncCenterSheet(
     userEmail: String?,
     syncStatus: SyncStatusUi,
     preferences: ReadingPreferences,
+    appTheme: ScholarAppTheme = ScholarAppTheme.RETRO_AMBER_SLATE,
+    themeAppearance: ThemeAppearanceMode = ThemeAppearanceMode.AUTO,
     syncViewingSettings: Boolean,
     connectedDevices: List<ConnectedDevice>,
     currentDeviceId: String,
@@ -149,6 +177,8 @@ fun SyncCenterSheet(
     onSyncNow: () -> Unit,
     onAuthorizeDrive: () -> Unit,
     onUpdatePreferences: ((ReadingPreferences) -> ReadingPreferences) -> Unit,
+    onSelectAppTheme: (ScholarAppTheme) -> Unit = {},
+    onSelectThemeAppearance: (ThemeAppearanceMode) -> Unit = {},
     onToggleSyncViewingSettings: (Boolean) -> Unit,
     onClearCache: () -> Unit,
     onRemoveDevice: (String) -> Unit,
@@ -298,12 +328,23 @@ fun SyncCenterSheet(
                 }
             }
 
+            // UI Theme & Appearance
+            ThemeSelectorSection(
+                selectedTheme = appTheme,
+                selectedAppearance = themeAppearance,
+                legacyDarkStudyTheme = preferences.darkStudyTheme,
+                onSelectTheme = onSelectAppTheme,
+                onSelectAppearance = onSelectThemeAppearance
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
             // Reading & Sync Settings
             Text("Reading & Sync Settings", style = MaterialTheme.typography.titleMedium)
 
             SettingSwitchRow(
                 title = "Sync App & Viewing Settings",
-                subtitle = "Sync theme, screen-on, scroll mode, zoom, and rotation across devices. PDFs and highlights always sync.",
+                subtitle = "Sync theme mode, screen-on, scroll mode, zoom, and rotation across devices. PDFs and highlights always sync.",
                 checked = syncViewingSettings,
                 icon = Icons.Filled.Sync,
                 switchModifier = Modifier.testTag("setting_sync_viewing_settings"),
@@ -349,14 +390,6 @@ fun SyncCenterSheet(
                 checked = preferences.wifiOnlySync,
                 icon = Icons.Filled.Wifi,
                 onCheckedChange = { checked -> onUpdatePreferences { it.copy(wifiOnlySync = checked) } }
-            )
-
-            SettingSwitchRow(
-                title = "Dark Study Theme",
-                subtitle = "Warm charcoal paper theme for low-glare reading",
-                checked = preferences.darkStudyTheme,
-                icon = Icons.Filled.Devices,
-                onCheckedChange = { checked -> onUpdatePreferences { it.copy(darkStudyTheme = checked) } }
             )
 
             SettingSwitchRow(
@@ -446,6 +479,195 @@ fun SyncCenterSheet(
                     Icon(Icons.AutoMirrored.Filled.Logout, null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Sign Out")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ThemeSelectorSection(
+    selectedTheme: ScholarAppTheme,
+    selectedAppearance: ThemeAppearanceMode,
+    legacyDarkStudyTheme: Boolean,
+    onSelectTheme: (ScholarAppTheme) -> Unit,
+    onSelectAppearance: (ThemeAppearanceMode) -> Unit
+) {
+    val systemDark = isSystemInDarkTheme()
+    val previewDark = resolveDarkTheme(selectedAppearance, legacyDarkStudyTheme, systemDark)
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Palette,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text("UI Theme", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "${selectedTheme.displayName} • ${if (previewDark) "Dark" else "Light"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Appearance Mode", style = MaterialTheme.typography.bodyMedium)
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                ThemeAppearanceMode.entries.forEachIndexed { idx, mode ->
+                    SegmentedButton(
+                        selected = selectedAppearance == mode,
+                        onClick = { onSelectAppearance(mode) },
+                        shape = SegmentedButtonDefaults.itemShape(idx, ThemeAppearanceMode.entries.size),
+                        modifier = Modifier.testTag("theme_appearance_${mode.name}")
+                    ) {
+                        Text(mode.label, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ScholarAppTheme.entries.chunked(2).forEach { rowThemes ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    rowThemes.forEach { theme ->
+                        ThemeOptionCard(
+                            theme = theme,
+                            selected = theme == selectedTheme,
+                            previewDark = previewDark,
+                            onClick = { onSelectTheme(theme) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (rowThemes.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemeOptionCard(
+    theme: ScholarAppTheme,
+    selected: Boolean,
+    previewDark: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeScheme = theme.colorScheme(previewDark)
+    val companionScheme = theme.colorScheme(!previewDark)
+    val borderColor = if (selected) MaterialTheme.colorScheme.primary else activeScheme.outline
+    val borderWidth = if (selected) 2.dp else 1.dp
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = activeScheme.surfaceVariant,
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .border(borderWidth, borderColor, RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag("theme_option_${theme.name}")
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            // Mini UI preview strip reflecting the theme's Light or Dark colorway
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(activeScheme.background)
+                    .border(1.dp, activeScheme.outline, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(activeScheme.primary)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(28.dp)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(activeScheme.surface)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(activeScheme.secondary)
+                        )
+                    }
+                    // Companion colorway dot (Dark when viewing Light, Light when viewing Dark)
+                    Box(
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(companionScheme.background)
+                            .border(2.dp, companionScheme.primary, CircleShape)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = theme.displayName,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold
+                        ),
+                        color = activeScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (theme == ScholarAppTheme.RETRO_AMBER_SLATE) "Default • ${theme.subtitle}" else theme.subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = activeScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Filled.CheckCircle,
+                        contentDescription = "Selected theme",
+                        tint = activeScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
         }

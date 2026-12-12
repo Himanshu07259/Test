@@ -25,11 +25,17 @@ import com.example.model.NormPoint
 import com.example.model.PdfAnnotation
 import com.example.model.ReaderColorMode
 import com.example.model.ScrollMode
+import com.example.ui.theme.ScholarAppTheme
+import com.example.ui.theme.ThemeAppearanceMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
@@ -63,7 +69,8 @@ data class DeviceLocalPdf(
     val fileSizeBytes: Long,
     val thumbnailPath: String?,
     val modifiedMs: Long,
-    val sourceLabel: String
+    val sourceLabel: String,
+    val fromLinkedFolder: Boolean = false
 )
 
 data class PdfPageDimension(
@@ -71,13 +78,33 @@ data class PdfPageDimension(
     val heightPt: Int
 )
 
-class PdfDocumentManager(private val appContext: Context) {
+open class PdfDocumentManager(private val appContext: Context) {
 
     val pdfDir: File by lazy { File(appContext.filesDir, "pdfs").apply { mkdirs() } }
     val thumbDir: File by lazy { File(appContext.filesDir, "thumbs").apply { mkdirs() } }
     val exportDir: File by lazy { File(appContext.cacheDir, "exports").apply { mkdirs() } }
     private val readerPrefs by lazy {
         appContext.applicationContext.getSharedPreferences("scholarink_reader_local", Context.MODE_PRIVATE)
+    }
+
+    private val _appTheme by lazy {
+        MutableStateFlow(ScholarAppTheme.fromRaw(readerPrefs.getString("app_theme", null)))
+    }
+    val appTheme: StateFlow<ScholarAppTheme> by lazy { _appTheme.asStateFlow() }
+
+    private val _themeAppearance by lazy {
+        MutableStateFlow(ThemeAppearanceMode.fromRaw(readerPrefs.getString("theme_appearance", null)))
+    }
+    val themeAppearance: StateFlow<ThemeAppearanceMode> by lazy { _themeAppearance.asStateFlow() }
+
+    fun setAppTheme(theme: ScholarAppTheme) {
+        readerPrefs.edit().putString("app_theme", theme.name).apply()
+        _appTheme.value = theme
+    }
+
+    fun setThemeAppearance(mode: ThemeAppearanceMode) {
+        readerPrefs.edit().putString("theme_appearance", mode.name).apply()
+        _themeAppearance.value = mode
     }
 
     fun getReaderColorMode(docId: String): ReaderColorMode =
@@ -382,7 +409,7 @@ class PdfDocumentManager(private val appContext: Context) {
     private val localThumbSemaphore = Semaphore(2)
     private val pdfExtRegex = Regex("\\.pdf$", RegexOption.IGNORE_CASE)
 
-    suspend fun scanDeviceLocalPdfs(maxResults: Int = Int.MAX_VALUE): List<DeviceLocalPdf> = withContext(Dispatchers.IO) {
+    open suspend fun scanDeviceLocalPdfs(maxResults: Int = Int.MAX_VALUE): List<DeviceLocalPdf> = withContext(Dispatchers.IO) {
         val found = mutableListOf<DeviceLocalPdf>()
         val seenUris = mutableSetOf<String>()
         val seenSafDocKeys = mutableSetOf<String>()
@@ -394,7 +421,8 @@ class PdfDocumentManager(private val appContext: Context) {
             sizeBytes: Long,
             modifiedMs: Long,
             sourceLabel: String,
-            safDocKey: String? = null
+            safDocKey: String? = null,
+            fromLinkedFolder: Boolean = false
         ) {
             if (found.size >= maxResults) return
             val uriStr = uri.toString()
@@ -423,7 +451,8 @@ class PdfDocumentManager(private val appContext: Context) {
                     fileSizeBytes = safeSize,
                     thumbnailPath = cachedThumbnailPathForUri(uri),
                     modifiedMs = modifiedMs,
-                    sourceLabel = sourceLabel
+                    sourceLabel = sourceLabel,
+                    fromLinkedFolder = fromLinkedFolder
                 )
             )
         }
@@ -485,7 +514,8 @@ class PdfDocumentManager(private val appContext: Context) {
                                         sizeBytes = size,
                                         modifiedMs = mod,
                                         sourceLabel = folderLabel,
-                                        safDocKey = "$authority|$docId"
+                                        safDocKey = "$authority|$docId",
+                                        fromLinkedFolder = true
                                     )
                                 }
                             }
@@ -593,7 +623,7 @@ class PdfDocumentManager(private val appContext: Context) {
         }
     }
 
-    suspend fun importFromUri(uri: Uri): Result<ImportedPdfMetadata> = withContext(Dispatchers.IO) {
+    open suspend fun importFromUri(uri: Uri): Result<ImportedPdfMetadata> = withContext(Dispatchers.IO) {
         val tempFile = File(pdfDir, "import_${UUID.randomUUID()}.tmp")
         try {
             takePersistableUriPermissionBestEffort(uri)
@@ -997,19 +1027,31 @@ class PdfDocumentManager(private val appContext: Context) {
                     val rx = b.left * width
                     val ry = b.top * height
                     if (ann.type == AnnotationType.STICKY_NOTE) {
+                        val side = maxOf(b.width * width, b.height * height).coerceIn(10f, minOf(width, height) * 0.25f)
+                        val radius = (side / 2f).coerceAtLeast(6f)
+                        val cx = rx + radius
+                        val cy = ry + radius
                         paint.style = Paint.Style.FILL
-                        canvas.drawCircle(rx + 8f, ry + 8f, 9f, paint)
+                        canvas.drawCircle(cx, cy, radius, paint)
                         paint.style = Paint.Style.STROKE
-                        paint.strokeWidth = 1.2f
+                        paint.strokeWidth = (radius * 0.14f).coerceAtLeast(1.1f)
                         paint.color = Color.argb(180, 31, 27, 22)
-                        canvas.drawCircle(rx + 8f, ry + 8f, 9f, paint)
+                        canvas.drawCircle(cx, cy, radius, paint)
                     } else if (text.isNotBlank()) {
                         paint.style = Paint.Style.FILL
                         paint.color = Color.rgb(31, 27, 22)
-                        paint.textSize = (width * 0.02f).coerceIn(9f, 14f)
-                        val maxTextW = (b.width * width).coerceAtLeast(100f) - 10f
+                        val refDim = minOf(width, height).coerceAtLeast(120f)
+                        val fontNorm = ann.payload.fontSizeNorm ?: 0.032f
+                        paint.textSize = (fontNorm * refDim * 0.88f).coerceIn(7f, 96f)
+                        val boxW = (b.width * width).coerceAtLeast(28f)
+                        val pad = (paint.textSize * 0.35f).coerceIn(4f, 12f)
+                        val maxTextW = (boxW - pad * 2f).coerceAtLeast(14f)
                         val wrappedLines = mutableListOf<String>()
                         for (paragraph in text.split('\n')) {
+                            if (paragraph.isEmpty()) {
+                                wrappedLines += ""
+                                continue
+                            }
                             var start = 0
                             while (start < paragraph.length) {
                                 val count = paint.breakText(paragraph, start, paragraph.length, true, maxTextW, null).coerceAtLeast(1)
@@ -1017,20 +1059,19 @@ class PdfDocumentManager(private val appContext: Context) {
                                 start += count
                             }
                         }
-                        val lineHeight = paint.textSize * 1.25f
-                        val boxW = (b.width * width).coerceAtLeast(100f)
-                        val boxH = maxOf((b.height * height).coerceAtLeast(22f), wrappedLines.size * lineHeight + 10f)
+                        val lineHeight = paint.textSize * 1.24f
+                        val boxH = maxOf((b.height * height).coerceAtLeast(16f), wrappedLines.size * lineHeight + pad * 2f)
                         paint.style = Paint.Style.FILL
-                        paint.color = Color.argb(56, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
+                        paint.color = Color.argb(46, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
                         canvas.drawRoundRect(RectF(rx, ry, rx + boxW, ry + boxH), 6f, 6f, paint)
                         paint.style = Paint.Style.STROKE
-                        paint.strokeWidth = 1.2f
-                        paint.color = Color.argb(190, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
+                        paint.strokeWidth = 1.1f
+                        paint.color = Color.argb(175, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
                         canvas.drawRoundRect(RectF(rx, ry, rx + boxW, ry + boxH), 6f, 6f, paint)
                         paint.style = Paint.Style.FILL
                         paint.color = Color.rgb(31, 27, 22)
                         wrappedLines.forEachIndexed { lineIdx, line ->
-                            canvas.drawText(line, rx + 5f, ry + 5f + paint.textSize + lineIdx * lineHeight, paint)
+                            canvas.drawText(line, rx + pad, ry + pad + paint.textSize + lineIdx * lineHeight, paint)
                         }
                     }
                 }
@@ -1054,6 +1095,9 @@ class PdfRenderSession(pdfFile: File) : AutoCloseable {
 
     val pageCount: Int = renderer.pageCount
     private val pageDimensions = ConcurrentHashMap<Int, PdfPageDimension>()
+    private val _dimensionVersion = MutableStateFlow(0)
+    val dimensionVersion: StateFlow<Int> = _dimensionVersion.asStateFlow()
+
     private val defaultDimension: PdfPageDimension = if (pageCount > 0) {
         runCatching {
             renderer.openPage(0).use { page ->
@@ -1076,11 +1120,43 @@ class PdfRenderSession(pdfFile: File) : AutoCloseable {
         return if (rotationDegrees % 180 == 0) base else PdfPageDimension(base.heightPt, base.widthPt)
     }
 
+    fun hasCachedDimension(pageIndex: Int): Boolean = pageDimensions.containsKey(pageIndex)
+
+    suspend fun preloadAllPageDimensions() = withContext(Dispatchers.IO) {
+        if (closed || pageCount <= 1) return@withContext
+        var changedCount = 0
+        for (i in 1 until pageCount) {
+            if (closed) break
+            if (pageDimensions.containsKey(i)) continue
+            val dim = synchronized(rendererLock) {
+                if (closed) return@withContext
+                pageDimensions[i] ?: runCatching {
+                    renderer.openPage(i).use { page ->
+                        PdfPageDimension(page.width.coerceAtLeast(1), page.height.coerceAtLeast(1))
+                    }
+                }.getOrNull()?.also { pageDimensions[i] = it }
+            }
+            if (dim != null && dim != defaultDimension) {
+                changedCount++
+                if (changedCount % 4 == 1) {
+                    _dimensionVersion.value++
+                }
+            }
+            if (i % 10 == 0) yield()
+        }
+        if (changedCount > 0) {
+            _dimensionVersion.value++
+        }
+    }
+
     private fun renderLocked(pageIndex: Int, widthPx: Int, rot: Int): Bitmap {
         return renderer.openPage(pageIndex).use { page ->
             val pw = page.width.coerceAtLeast(1)
             val ph = page.height.coerceAtLeast(1)
-            pageDimensions.putIfAbsent(pageIndex, PdfPageDimension(pw, ph))
+            val discovered = PdfPageDimension(pw, ph)
+            if (pageDimensions.putIfAbsent(pageIndex, discovered) == null && discovered != defaultDimension) {
+                _dimensionVersion.value++
+            }
 
             val rotatedBaseW = if (rot % 180 == 0) pw else ph
             val rotatedBaseH = if (rot % 180 == 0) ph else pw
