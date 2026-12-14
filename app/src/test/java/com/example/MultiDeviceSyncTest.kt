@@ -1428,11 +1428,21 @@ class MultiDeviceSyncTest {
             )
         )
         syncA.syncNow(userId)
+        val remoteNotes33 = cloudRemote.annotationsFor(doc1.id)
+        assertEquals(1, remoteNotes33.size)
+        assertTrue(remoteNotes33.first().payload.images.all { it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) })
+        assertTrue(AnnotationPayloadCodec.encode(remoteNotes33.first().payload).length < 512)
+
+        PdfDocumentManager.stickyImagesDir(context).listFiles()?.forEach { it.delete() }
         syncB.syncNow(userId)
         syncB.pullDocumentDetails(userId, doc1.id)
         val syncedNotes = syncB.observeAnnotations(userId, doc1.id).first()
         assertEquals(1, syncedNotes.size)
-        assertEquals(listOf("aGVsbG8=", "d29ybGQ="), syncedNotes.first().payload.images)
+        assertTrue(syncedNotes.first().payload.images.all { it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) })
+        assertEquals(
+            listOf("aGVsbG8=", "d29ybGQ="),
+            syncedNotes.first().payload.images.mapNotNull { PdfDocumentManager.readStickyImageBase64(context, it) }
+        )
         assertEquals("Diagram reference", syncedNotes.first().textContent)
 
         // 5. Remove from app preserves original source file; delete from device calls sourceDeleteHandler
@@ -1533,19 +1543,22 @@ class MultiDeviceSyncTest {
                 textContent = "Six diagrams"
             )
         )
+        val stickyCountBefore34 = cloudDrive.uploadedStickyImageCount()
         syncA.syncNow(userId)
-        // Verify every uploaded Firestore annotation doc satisfies the 300 KB payloadJson rule
+        // Verify images are uploaded ONLY to Drive and Firestore holds only compact driveimg: refs in a single doc
+        assertEquals(stickyCountBefore34 + 6, cloudDrive.uploadedStickyImageCount())
         val remoteAnns = cloudRemote.annotationsFor(notesDoc.id)
-        assertTrue(remoteAnns.size >= 2)
-        remoteAnns.forEach { ra ->
-            val encodedLen = AnnotationPayloadCodec.encode(ra.payload).length
-            assertTrue("Chunk payloadJson exceeded 300KB: $encodedLen", encodedLen <= 300_000)
-        }
+        assertEquals(1, remoteAnns.size)
+        assertEquals(6, remoteAnns.first().payload.images.size)
+        assertTrue(remoteAnns.first().payload.images.all { it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) })
+        val encodedLen = AnnotationPayloadCodec.encode(remoteAnns.first().payload).length
+        assertTrue("Firestore annotation payloadJson unexpectedly large: $encodedLen", encodedLen < 2_048)
 
+        // Wipe local sticky image cache to verify Device B actually downloads all 6 images from Google Drive
+        PdfDocumentManager.stickyImagesDir(context).listFiles()?.forEach { it.delete() }
         syncB.syncNow(userId)
         syncB.pullDocumentDetails(userId, notesDoc.id)
         val notesOnB = syncB.observeAnnotations(userId, notesDoc.id).first()
-        // Companion chunks must NOT appear as standalone annotations
         assertEquals(1, notesOnB.size)
         val restoredImages = notesOnB.first().payload.images.mapNotNull {
             PdfDocumentManager.readStickyImageBase64(context, it)
@@ -1738,7 +1751,7 @@ class MultiDeviceSyncTest {
         val storedBase64 = PdfDocumentManager.readStickyImageBase64(context, storedRef)!!
         org.junit.Assert.assertArrayEquals(expectedOrigBytes, android.util.Base64.decode(storedBase64, android.util.Base64.NO_WRAP))
 
-        // 2. A single large original image (600 KB raw -> ~800 KB base64) plus a small image syncs bit-for-bit across sliced Firestore chunks
+        // 2. When Google Drive is disconnected, sticky note image is kept locally and NOT pushed to Firestore
         val pdfFile = writeSamplePdfFile(tempDirA, "lossless_sync_36.pdf", "Lossless 36")
         val doc = (syncA.registerImportedPdf(
             userId, "Lossless 36", "sha256_lossless_36", pdfFile.length(), 2, pdfFile, null, null
@@ -1748,6 +1761,7 @@ class MultiDeviceSyncTest {
         val largeB64 = android.util.Base64.encodeToString(largeRaw, android.util.Base64.NO_WRAP)
         val smallB64 = android.util.Base64.encodeToString(smallRaw, android.util.Base64.NO_WRAP)
 
+        cloudDrive.authorized = false
         syncA.saveAnnotation(
             PdfAnnotation(
                 id = "sticky_lossless_36",
@@ -1763,14 +1777,21 @@ class MultiDeviceSyncTest {
             )
         )
         syncA.syncNow(userId)
+        assertTrue("Expected zero image annotations in Firestore while Drive unauthorized", cloudRemote.annotationsFor(doc.id).isEmpty())
+
+        // Reconnect Google Drive -> images upload to Drive only and Firestore receives compact driveimg: refs
+        cloudDrive.authorized = true
+        syncA.syncNow(userId)
 
         val remoteAnns = cloudRemote.annotationsFor(doc.id)
-        assertTrue("Expected multi-part remote chunks, got ${remoteAnns.size}", remoteAnns.size >= 4)
-        remoteAnns.forEach { ra ->
-            val len = AnnotationPayloadCodec.encode(ra.payload).length
-            assertTrue("Remote payloadJson exceeded 300KB rule: $len", len <= 300_000)
-        }
+        assertEquals(1, remoteAnns.size)
+        assertEquals(2, remoteAnns.first().payload.images.size)
+        assertTrue(remoteAnns.first().payload.images.all { it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) })
+        val remoteLen = AnnotationPayloadCodec.encode(remoteAnns.first().payload).length
+        assertTrue("Firestore annotation must only hold Drive references, not image bytes (len=$remoteLen)", remoteLen < 1_024)
 
+        // Clear local cache to verify Device B downloads exact lossless bytes from Drive
+        PdfDocumentManager.stickyImagesDir(context).listFiles()?.forEach { it.delete() }
         syncB.syncNow(userId)
         syncB.pullDocumentDetails(userId, doc.id)
         val syncedNotes = syncB.observeAnnotations(userId, doc.id).first()
@@ -2222,6 +2243,10 @@ private class InMemoryDriveStorage : CloudFileStorageProvider {
     private val blobsById = mutableMapOf<String, ByteArray>()
     private val idByHash = mutableMapOf<String, String>()
     private val idByName = mutableMapOf<String, String>()
+    private val stickyBlobsById = mutableMapOf<String, ByteArray>()
+    private val stickyIdByHash = mutableMapOf<String, String>()
+
+    fun uploadedStickyImageCount(): Int = stickyBlobsById.size
 
     override suspend fun isAuthorized(): Boolean = authorized
 
@@ -2246,6 +2271,32 @@ private class InMemoryDriveStorage : CloudFileStorageProvider {
         return Result.success(Unit)
     }
 
+    override suspend fun uploadStickyImage(
+        localFile: File,
+        remoteName: String,
+        contentHash: String,
+        existingRemoteFileId: String?
+    ): Result<String> {
+        if (!authorized) return Result.failure(DriveAuthRequiredException("Not authorized"))
+        val existing = existingRemoteFileId ?: stickyIdByHash[contentHash]
+        if (existing != null && stickyBlobsById.containsKey(existing)) {
+            return Result.success(existing)
+        }
+        val id = existing ?: "drv_img_${stickyIdByHash.size + 1}"
+        stickyBlobsById[id] = localFile.readBytes()
+        stickyIdByHash[contentHash] = id
+        return Result.success(id)
+    }
+
+    override suspend fun downloadStickyImage(remoteFileId: String, destinationFile: File): Result<Unit> {
+        if (!authorized) return Result.failure(DriveAuthRequiredException("Not authorized"))
+        val bytes = stickyBlobsById[remoteFileId]
+            ?: return Result.failure(IllegalStateException("Missing remote sticky image: $remoteFileId"))
+        destinationFile.parentFile?.mkdirs()
+        destinationFile.writeBytes(bytes)
+        return Result.success(Unit)
+    }
+
     override suspend fun findPdfByHash(contentHash: String): Result<String?> =
         Result.success(idByHash[contentHash])
 
@@ -2257,6 +2308,7 @@ private class InMemoryDriveStorage : CloudFileStorageProvider {
 
     override suspend fun deletePdf(remoteFileId: String): Result<Unit> {
         blobsById.remove(remoteFileId)
+        stickyBlobsById.remove(remoteFileId)
         return Result.success(Unit)
     }
 }

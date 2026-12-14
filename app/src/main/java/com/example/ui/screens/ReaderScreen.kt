@@ -113,10 +113,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
+import android.graphics.Bitmap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -200,6 +202,7 @@ fun ReaderScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val dimensionVersion by viewModel.pageDimensionVersion.collectAsStateWithLifecycle()
+    val stickyImageVersion by viewModel.stickyImageVersion.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -1482,7 +1485,9 @@ fun ReaderScreen(
             allowImages = placement.isStickyPin,
             allowFontSize = isTextNote,
             initialFontSizeNorm = state.textNoteSizeNorm,
+            stickyImageVersion = stickyImageVersion,
             onEncodeImage = viewModel::encodeStickyNoteImage,
+            onLoadImageBitmap = viewModel::loadStickyImageBitmap,
             onDismiss = { pendingNotePlacement = null },
             onSave = { text, colorArgb, images, fontSizeNorm ->
                 if (placement.fromSelection) {
@@ -1533,7 +1538,9 @@ fun ReaderScreen(
             showMoveResize = isMoveResizable,
             anchorQuote = noteAnn.anchorText,
             showDelete = true,
+            stickyImageVersion = stickyImageVersion,
             onEncodeImage = viewModel::encodeStickyNoteImage,
+            onLoadImageBitmap = viewModel::loadStickyImageBitmap,
             onMoveResize = {
                 editingNoteAnnotation = null
                 viewModel.selectAnnotationFromReader(noteAnn)
@@ -1709,7 +1716,9 @@ private fun NoteEditorDialog(
     showMoveResize: Boolean = false,
     anchorQuote: String? = null,
     showDelete: Boolean = false,
+    stickyImageVersion: Int = 0,
     onEncodeImage: suspend (Uri) -> Result<String> = { Result.failure(UnsupportedOperationException()) },
+    onLoadImageBitmap: (suspend (String, Int?) -> Bitmap?)? = null,
     onMoveResize: () -> Unit = {},
     onDelete: () -> Unit = {},
     onDismiss: () -> Unit,
@@ -1799,13 +1808,22 @@ private fun NoteEditorDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             images.forEachIndexed { idx, encoded ->
-                                val bmp = remember(encoded) {
-                                    com.example.pdf.PdfDocumentManager.decodeStickyImageBitmap(
-                                        context = context,
-                                        entry = encoded,
-                                        maxDimPx = 256
-                                    )
+                                val thumbState by produceState<Pair<Boolean, Bitmap?>>(
+                                    initialValue = true to null,
+                                    key1 = encoded,
+                                    key2 = stickyImageVersion
+                                ) {
+                                    val loaded = withContext(Dispatchers.IO) {
+                                        onLoadImageBitmap?.invoke(encoded, 256)
+                                            ?: com.example.pdf.PdfDocumentManager.decodeStickyImageBitmap(
+                                                context = context,
+                                                entry = encoded,
+                                                maxDimPx = 256
+                                            )
+                                    }
+                                    value = false to loaded
                                 }
+                                val (isLoadingThumb, bmp) = thumbState
                                 Box(
                                     modifier = Modifier
                                         .size(88.dp)
@@ -1821,6 +1839,13 @@ private fun NoteEditorDialog(
                                             contentDescription = "Attached note image ${idx + 1}",
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else if (isLoadingThumb) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier
+                                                .align(Alignment.Center)
+                                                .size(22.dp),
+                                            strokeWidth = 2.dp
                                         )
                                     }
                                     Surface(
@@ -1947,13 +1972,22 @@ private fun NoteEditorDialog(
     )
 
     previewImageEntry?.let { encoded ->
-        val fullBmp = remember(encoded) {
-            com.example.pdf.PdfDocumentManager.decodeStickyImageBitmap(
-                context = context,
-                entry = encoded,
-                maxDimPx = 4096
-            )
+        val fullPreviewState by produceState<Pair<Boolean, Bitmap?>>(
+            initialValue = true to null,
+            key1 = encoded,
+            key2 = stickyImageVersion
+        ) {
+            val loaded = withContext(Dispatchers.IO) {
+                onLoadImageBitmap?.invoke(encoded, 4096)
+                    ?: com.example.pdf.PdfDocumentManager.decodeStickyImageBitmap(
+                        context = context,
+                        entry = encoded,
+                        maxDimPx = 4096
+                    )
+            }
+            value = false to loaded
         }
+        val (isLoadingFull, fullBmp) = fullPreviewState
         var imgScale by remember(encoded) { mutableFloatStateOf(1f) }
         var imgOffset by remember(encoded) { mutableStateOf(Offset.Zero) }
         var viewportSize by remember(encoded) { mutableStateOf(IntSize.Zero) }
@@ -2040,6 +2074,18 @@ private fun NoteEditorDialog(
                                 translationY = imgOffset.y
                             }
                             .testTag("sticky_image_preview_zoomable")
+                    )
+                } else if (isLoadingFull) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        modifier = Modifier.size(36.dp)
+                    )
+                } else {
+                    Text(
+                        text = "Image unavailable offline. Connect Google Drive to view.",
+                        color = Color.White.copy(alpha = 0.85f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(24.dp)
                     )
                 }
                 if (imgScale > 1.02f) {

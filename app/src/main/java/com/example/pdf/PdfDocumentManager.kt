@@ -354,6 +354,9 @@ open class PdfDocumentManager(private val appContext: Context) {
             }
         }
 
+    fun decodeStickyNoteImage(entry: String, maxDimPx: Int? = null): Bitmap? =
+        decodeStickyImageBitmap(appContext, entry, maxDimPx)
+
     private fun decodeFileScaledForNote(file: File, maxInitialDim: Int): Bitmap? {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
             val viaImageDecoder = runCatching {
@@ -745,13 +748,59 @@ open class PdfDocumentManager(private val appContext: Context) {
 
     companion object {
         const val STICKY_IMAGE_REF_PREFIX = "imgfile:"
+        const val DRIVE_IMAGE_REF_PREFIX = "driveimg:"
+
+        data class DriveImageRef(
+            val driveFileId: String,
+            val localFileName: String
+        )
+
+        private fun sanitizeImageFileName(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isBlank() || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")) {
+                return null
+            }
+            return trimmed
+        }
+
+        fun formatDriveImageRef(driveFileId: String, localFileName: String): String =
+            "$DRIVE_IMAGE_REF_PREFIX$driveFileId:$localFileName"
+
+        fun parseDriveImageRef(entry: String): DriveImageRef? {
+            if (!entry.startsWith(DRIVE_IMAGE_REF_PREFIX)) return null
+            val rest = entry.removePrefix(DRIVE_IMAGE_REF_PREFIX).trim()
+            if (rest.isBlank()) return null
+            val colonIdx = rest.indexOf(':')
+            return if (colonIdx > 0) {
+                val driveId = sanitizeImageFileName(rest.substring(0, colonIdx)) ?: return null
+                val fileName = sanitizeImageFileName(rest.substring(colonIdx + 1)) ?: "drv_$driveId.img"
+                DriveImageRef(driveId, fileName)
+            } else {
+                val driveId = sanitizeImageFileName(rest) ?: return null
+                DriveImageRef(driveId, "drv_$driveId.img")
+            }
+        }
 
         fun stickyImagesDir(context: Context): File =
             File(context.filesDir, "sticky_note_images").apply { mkdirs() }
 
-        fun persistStickyImageFile(context: Context, sourceFile: File): String {
+        fun localStickyImageFile(context: Context, entry: String): File? {
+            return when {
+                entry.startsWith(STICKY_IMAGE_REF_PREFIX) -> {
+                    val name = sanitizeImageFileName(entry.removePrefix(STICKY_IMAGE_REF_PREFIX)) ?: return null
+                    File(stickyImagesDir(context), name)
+                }
+                entry.startsWith(DRIVE_IMAGE_REF_PREFIX) -> {
+                    val parsed = parseDriveImageRef(entry) ?: return null
+                    File(stickyImagesDir(context), parsed.localFileName)
+                }
+                else -> null
+            }
+        }
+
+        fun computeSha256Hex(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")
-            sourceFile.inputStream().use { input ->
+            file.inputStream().use { input ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
                     val read = input.read(buf)
@@ -759,7 +808,30 @@ open class PdfDocumentManager(private val appContext: Context) {
                     digest.update(buf, 0, read)
                 }
             }
-            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        fun ensureLocalStickyImageFile(context: Context, entry: String): Pair<File, String>? {
+            if (entry.isBlank()) return null
+            if (entry.startsWith(DRIVE_IMAGE_REF_PREFIX)) {
+                val file = localStickyImageFile(context, entry) ?: return null
+                if (!file.exists() || file.length() <= 0L) return null
+                val hexFromName = file.name.removeSuffix(".img")
+                    .takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' } }
+                    ?: runCatching { computeSha256Hex(file) }.getOrNull() ?: return null
+                return file to hexFromName
+            }
+            val normalizedRef = if (entry.startsWith(STICKY_IMAGE_REF_PREFIX)) entry else persistStickyImageToFile(context, entry)
+            val file = localStickyImageFile(context, normalizedRef) ?: return null
+            if (!file.exists() || file.length() <= 0L) return null
+            val hexFromName = file.name.removeSuffix(".img")
+                .takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' } }
+                ?: runCatching { computeSha256Hex(file) }.getOrNull() ?: return null
+            return file to hexFromName
+        }
+
+        fun persistStickyImageFile(context: Context, sourceFile: File): String {
+            val hex = computeSha256Hex(sourceFile)
             val outFile = File(stickyImagesDir(context), "$hex.img")
             if (!outFile.exists() || outFile.length() != sourceFile.length()) {
                 sourceFile.copyTo(outFile, overwrite = true)
@@ -768,7 +840,7 @@ open class PdfDocumentManager(private val appContext: Context) {
         }
 
         fun persistStickyImageToFile(context: Context, entry: String): String {
-            if (entry.startsWith(STICKY_IMAGE_REF_PREFIX)) return entry
+            if (entry.startsWith(STICKY_IMAGE_REF_PREFIX) || entry.startsWith(DRIVE_IMAGE_REF_PREFIX)) return entry
             val bytes = runCatching { Base64.decode(entry, Base64.DEFAULT) }.getOrNull() ?: return entry
             val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
                 .joinToString("") { "%02x".format(it) }
@@ -781,20 +853,18 @@ open class PdfDocumentManager(private val appContext: Context) {
 
         fun readStickyImageBase64(context: Context, entry: String): String? {
             if (entry.isBlank()) return null
-            if (!entry.startsWith(STICKY_IMAGE_REF_PREFIX)) return entry
-            val name = entry.removePrefix(STICKY_IMAGE_REF_PREFIX)
-            if (name.contains('/') || name.contains('\\') || name.contains("..")) return null
-            val file = File(stickyImagesDir(context), name)
-            if (!file.exists()) return null
-            return runCatching { Base64.encodeToString(file.readBytes(), Base64.NO_WRAP) }.getOrNull()
+            if (entry.startsWith(STICKY_IMAGE_REF_PREFIX) || entry.startsWith(DRIVE_IMAGE_REF_PREFIX)) {
+                val file = localStickyImageFile(context, entry) ?: return null
+                if (!file.exists()) return null
+                return runCatching { Base64.encodeToString(file.readBytes(), Base64.NO_WRAP) }.getOrNull()
+            }
+            return entry
         }
 
         fun decodeStickyImageBitmap(context: Context, entry: String, maxDimPx: Int? = null): Bitmap? {
             if (entry.isBlank()) return null
-            if (entry.startsWith(STICKY_IMAGE_REF_PREFIX)) {
-                val name = entry.removePrefix(STICKY_IMAGE_REF_PREFIX)
-                if (name.contains('/') || name.contains('\\') || name.contains("..")) return null
-                val file = File(stickyImagesDir(context), name)
+            if (entry.startsWith(STICKY_IMAGE_REF_PREFIX) || entry.startsWith(DRIVE_IMAGE_REF_PREFIX)) {
+                val file = localStickyImageFile(context, entry) ?: return null
                 if (!file.exists()) return null
                 return runCatching {
                     val opts = android.graphics.BitmapFactory.Options().apply {

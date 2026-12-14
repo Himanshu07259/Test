@@ -156,6 +156,7 @@ class ReaderViewModel(
     private val _activeSearchIndex = MutableStateFlow(0)
     private val _pageDimensionVersion = MutableStateFlow(0)
     val pageDimensionVersion: StateFlow<Int> = _pageDimensionVersion.asStateFlow()
+    val stickyImageVersion: StateFlow<Int> = syncCoordinator.stickyImageVersion
     private val _pageNavigationRequest = MutableSharedFlow<Int>(extraBufferCapacity = 4)
     val pageNavigationRequest: SharedFlow<Int> = _pageNavigationRequest.asSharedFlow()
 
@@ -418,6 +419,9 @@ class ReaderViewModel(
 
     init {
         syncCoordinator.acquireOpenDocument(userId, docId)
+        viewModelScope.launch {
+            syncCoordinator.ensureStickyImagesForDocument(userId, docId)
+        }
         loadDocument()
     }
 
@@ -759,6 +763,17 @@ class ReaderViewModel(
     suspend fun encodeStickyNoteImage(uri: Uri): Result<String> =
         pdfManager.encodeStickyNoteImage(uri)
 
+    suspend fun loadStickyImageBitmap(entry: String, maxDimPx: Int? = null): Bitmap? = withContext(Dispatchers.IO) {
+        val localBmp = pdfManager.decodeStickyNoteImage(entry, maxDimPx)
+        if (localBmp != null) return@withContext localBmp
+        if (entry.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) &&
+            syncCoordinator.ensureStickyImageLocal(entry).isSuccess
+        ) {
+            return@withContext pdfManager.decodeStickyNoteImage(entry, maxDimPx)
+        }
+        null
+    }
+
     // --- Drawing, Shapes, Notes, Select/Move/Resize, Erase, Undo/Redo ---
 
     fun addFreehandStroke(
@@ -1028,6 +1043,11 @@ class ReaderViewModel(
         refreshUndoFlags()
         viewModelScope.launch {
             syncCoordinator.saveAnnotation(ann)
+            if (ann.payload.images.any { !it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) } &&
+                !syncCoordinator.syncStatus.value.driveAuthorized
+            ) {
+                _events.emit("Sticky note saved locally. Connect Google Drive to sync its images across devices.")
+            }
         }
     }
 
@@ -1037,6 +1057,12 @@ class ReaderViewModel(
         refreshUndoFlags()
         viewModelScope.launch {
             syncCoordinator.saveAnnotation(after)
+            if (after.payload.images.any { !it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) } &&
+                after.payload.images != before.payload.images &&
+                !syncCoordinator.syncStatus.value.driveAuthorized
+            ) {
+                _events.emit("Sticky note saved locally. Connect Google Drive to sync its images across devices.")
+            }
         }
     }
 

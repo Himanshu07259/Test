@@ -28,6 +28,14 @@ interface CloudFileStorageProvider {
     suspend fun findPdfByName(remoteName: String): Result<String?> = Result.success(null)
     suspend fun deletePdf(remoteFileId: String): Result<Unit>
     suspend fun getStorageQuota(): Result<DriveStorageQuota> = Result.failure(UnsupportedOperationException("Storage quota unavailable"))
+    suspend fun uploadStickyImage(
+        localFile: File,
+        remoteName: String,
+        contentHash: String,
+        existingRemoteFileId: String? = null
+    ): Result<String> = Result.failure(UnsupportedOperationException("Sticky image Drive upload not supported"))
+    suspend fun downloadStickyImage(remoteFileId: String, destinationFile: File): Result<Unit> =
+        downloadPdf(remoteFileId, destinationFile)
 }
 
 class DriveAuthRequiredException(message: String) : IOException(message)
@@ -338,7 +346,101 @@ class GoogleDriveAppFolderProvider(
         }
     }
 
-    override suspend fun downloadPdf(remoteFileId: String, destinationFile: File): Result<Unit> = withContext(Dispatchers.IO) {
+    private suspend fun findStickyImageByHash(contentHash: String): Result<String?> = withContext(Dispatchers.IO) {
+        try {
+            val safeHash = contentHash.replace("'", "")
+            val query = "appProperties has { key='scholarink_img_hash' and value='$safeHash' } and 'appDataFolder' in parents and trashed = false"
+            Result.success(querySingleFileId(query, "appDataFolder", "sticky image search"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun uploadStickyImage(
+        localFile: File,
+        remoteName: String,
+        contentHash: String,
+        existingRemoteFileId: String?
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            if (!localFile.exists() || localFile.length() <= 0L) {
+                return@withContext Result.failure(IOException("Local sticky note image missing: ${localFile.absolutePath}"))
+            }
+            var bearer = requireBearer()
+
+            // Content-addressed by SHA-256 in Drive appDataFolder so identical images are never duplicated
+            var targetId = existingRemoteFileId
+            if (targetId == null) {
+                val matchedId = findStickyImageByHash(contentHash).getOrNull()
+                if (!matchedId.isNullOrBlank()) {
+                    return@withContext Result.success(matchedId)
+                }
+            }
+
+            fun buildImageUploadRequest(authHeader: String, patchFileId: String?): Request {
+                val multipartBody = buildMultipartUploadBody(
+                    localFile = localFile,
+                    remoteName = remoteName,
+                    contentHash = contentHash,
+                    isPatch = patchFileId != null,
+                    parentFolderId = "appDataFolder",
+                    mediaType = "application/octet-stream",
+                    hashPropertyKey = "scholarink_img_hash"
+                )
+                return if (patchFileId != null) {
+                    Request.Builder()
+                        .url("$UPLOAD_URL/$patchFileId?uploadType=multipart&fields=id")
+                        .addHeader("Authorization", authHeader)
+                        .patch(multipartBody)
+                        .build()
+                } else {
+                    Request.Builder()
+                        .url("$UPLOAD_URL?uploadType=multipart&fields=id")
+                        .addHeader("Authorization", authHeader)
+                        .post(multipartBody)
+                        .build()
+                }
+            }
+
+            var retriedAuth = false
+            while (true) {
+                client.newCall(buildImageUploadRequest(bearer, targetId)).execute().use { response ->
+                    val bodyStr = response.body?.string()
+                    if (response.code == 401 && !retriedAuth) {
+                        retriedAuth = true
+                        bearer = refreshBearerAfter401()
+                    } else if (response.code == 404 && targetId != null) {
+                        targetId = null
+                    } else if (!response.isSuccessful) {
+                        throwMappedHttpError(response.code, bodyStr, "sticky image upload")
+                    } else {
+                        if (bodyStr.isNullOrBlank()) throw IOException("Empty Drive sticky image upload response")
+                        val id = JSONObject(bodyStr).getString("id")
+                        return@withContext Result.success(id)
+                    }
+                }
+            }
+            throw IOException("Drive sticky image upload failed unexpectedly")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun downloadPdf(remoteFileId: String, destinationFile: File): Result<Unit> =
+        downloadFromDrive(remoteFileId, destinationFile, "Downloaded PDF was empty")
+
+    override suspend fun downloadStickyImage(remoteFileId: String, destinationFile: File): Result<Unit> =
+        downloadFromDrive(remoteFileId, destinationFile, "Downloaded sticky note image was empty")
+
+    private suspend fun downloadFromDrive(
+        remoteFileId: String,
+        destinationFile: File,
+        emptyErrorMessage: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         val tempFile = File(destinationFile.parentFile, "${destinationFile.name}.download.tmp")
         try {
             var bearer = requireBearer()
@@ -366,7 +468,7 @@ class GoogleDriveAppFolderProvider(
                             }
                         }
                         if (tempFile.length() <= 0L) {
-                            throw IOException("Downloaded PDF was empty")
+                            throw IOException(emptyErrorMessage)
                         }
                         if (destinationFile.exists()) destinationFile.delete()
                         if (!tempFile.renameTo(destinationFile)) {
@@ -423,23 +525,25 @@ class GoogleDriveAppFolderProvider(
         remoteName: String,
         contentHash: String,
         isPatch: Boolean,
-        parentFolderId: String = "appDataFolder"
+        parentFolderId: String = "appDataFolder",
+        mediaType: String = "application/pdf",
+        hashPropertyKey: String = "scholarink_hash"
     ): MultipartBody {
         val metadataJson = JSONObject().apply {
             put("name", remoteName)
             put("appProperties", JSONObject().apply {
-                put("scholarink_hash", contentHash)
+                put(hashPropertyKey, contentHash)
             })
             if (!isPatch) {
                 put("parents", JSONArray().put(parentFolderId))
             }
         }
         val metadataBody = metadataJson.toString().toRequestBody("application/json; charset=UTF-8".toMediaType())
-        val pdfBody = localFile.asRequestBody("application/pdf".toMediaTypeOrNull())
+        val fileBody = localFile.asRequestBody(mediaType.toMediaTypeOrNull())
         return MultipartBody.Builder()
             .setType("multipart/related".toMediaType())
             .addPart(metadataBody)
-            .addPart(pdfBody)
+            .addPart(fileBody)
             .build()
     }
 }

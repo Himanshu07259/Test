@@ -109,6 +109,8 @@ class SyncCoordinator(
     private val _driveStorageQuota = MutableStateFlow<DriveStorageQuota?>(null)
     private val _syncStatus = MutableStateFlow(SyncStatusUi())
     val syncStatus: StateFlow<SyncStatusUi> = _syncStatus.asStateFlow()
+    private val _stickyImageVersion = MutableStateFlow(0)
+    val stickyImageVersion: StateFlow<Int> = _stickyImageVersion.asStateFlow()
 
     private val localDeletePrefs by lazy {
         appContext.applicationContext.getSharedPreferences("scholarink_local_deletes", Context.MODE_PRIVATE)
@@ -586,6 +588,69 @@ class SyncCoordinator(
             val uid = activeUserId
             if (authorized && uid != null) {
                 syncNow(uid)
+            }
+        }
+    }
+
+    suspend fun ensureStickyImageLocal(entry: String): Result<Unit> {
+        val parsed = PdfDocumentManager.parseDriveImageRef(entry) ?: return Result.success(Unit)
+        val destFile = PdfDocumentManager.localStickyImageFile(appContext, entry)
+            ?: return Result.failure(IOException("Invalid sticky image reference."))
+        if (destFile.exists() && destFile.length() > 0L) return Result.success(Unit)
+        if (!connectivityObserver.readCurrentState().isOnline) {
+            return Result.failure(IllegalStateException("Device is offline."))
+        }
+        if (!fileStorage.isAuthorized()) {
+            _driveAuthorized.value = false
+            return Result.failure(DriveAuthRequiredException("Connect Google Drive to load sticky note images."))
+        }
+        val dl = fileStorage.downloadStickyImage(parsed.driveFileId, destFile)
+        return dl.onSuccess {
+            _driveAuthorized.value = true
+            _stickyImageVersion.value = _stickyImageVersion.value + 1
+        }.onFailure { err ->
+            if (err is DriveAuthRequiredException) {
+                _driveAuthorized.value = false
+            }
+        }
+    }
+
+    suspend fun ensureStickyImagesForDocument(userId: String, docId: String) {
+        val annotations = annotationDao.getAllForDocument(userId, docId).map { it.toDomain() }
+        val refs = annotations.filter { !it.deleted }.flatMap { it.payload.images }
+        downloadMissingStickyImages(refs)
+    }
+
+    private suspend fun ensureAllMissingStickyImagesDownloaded(userId: String) {
+        val docs = documentDao.getAllForUser(userId)
+        val refs = buildList {
+            for (doc in docs) {
+                if (doc.deleted || doc.syncPaused) continue
+                val anns = annotationDao.getAllForDocument(userId, doc.id)
+                for (entity in anns) {
+                    if (!entity.deleted) {
+                        addAll(entity.toDomain().payload.images)
+                    }
+                }
+            }
+        }
+        downloadMissingStickyImages(refs)
+    }
+
+    private suspend fun migrateLegacyStickyImagesToDrive(userId: String) {
+        if (!_driveAuthorized.value) return
+        val docs = documentDao.getAllForUser(userId)
+        for (doc in docs) {
+            if (doc.deleted || doc.syncPaused) continue
+            val localAnns = annotationDao.getAllForDocument(userId, doc.id)
+            for (entity in localAnns) {
+                if (entity.deleted) continue
+                val domain = entity.toDomain()
+                if (domain.payload.images.any { !it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) } &&
+                    !outboxDao.hasPending(userId, SyncEntityType.ANNOTATION, domain.id)
+                ) {
+                    enqueueOutbox(userId, SyncEntityType.ANNOTATION, domain.id, domain.documentId, SyncOperation.UPSERT)
+                }
             }
         }
     }
@@ -1380,6 +1445,9 @@ class SyncCoordinator(
             }
 
             backfillLocalThumbnails(userId)
+            if (driveAuthorizedNow) {
+                migrateLegacyStickyImagesToDrive(userId)
+            }
 
             // 1. Push all queued local outbox items (skipping paused PDFs, except pause-state toggles)
             val syncViewing = isSyncViewingSettingsEnabled(userId)
@@ -1398,6 +1466,14 @@ class SyncCoordinator(
                 if (op.entityType == SyncEntityType.DOCUMENT_BINARY && !_driveAuthorized.value) {
                     // Wait cleanly until the user connects Google Drive App Folder instead of looping errors
                     continue
+                }
+                if (op.entityType == SyncEntityType.ANNOTATION && !_driveAuthorized.value) {
+                    val annPending = annotationDao.getById(op.entityId)?.toDomain()
+                    if (annPending != null && !annPending.deleted &&
+                        annPending.payload.images.any { !it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) }
+                    ) {
+                        continue
+                    }
                 }
                 val pushResult = pushOutboxOperation(userId, op)
                 if (pushResult.isSuccess) {
@@ -1480,7 +1556,7 @@ class SyncCoordinator(
                         for (la in annotationDao.getAllForDocument(userId, ld.id)) {
                             if (!la.deleted && !outboxDao.hasPending(userId, SyncEntityType.ANNOTATION, la.id)) {
                                 enqueueOutbox(userId, SyncEntityType.ANNOTATION, la.id, ld.id, SyncOperation.UPSERT)
-                                if (pushAnnotationWithImageChunks(la.toDomain()).isSuccess) {
+                                if (pushAnnotationWithDriveImages(la.toDomain()).isSuccess) {
                                     outboxDao.deleteForEntity(userId, SyncEntityType.ANNOTATION, la.id)
                                 }
                             }
@@ -1530,6 +1606,10 @@ class SyncCoordinator(
                 anyError = anyError ?: it
             }
 
+            if (_driveAuthorized.value) {
+                ensureAllMissingStickyImagesDownloaded(userId)
+            }
+
             if (anyError == null) {
                 _lastError.value = null
                 _lastSyncMs.value = now
@@ -1546,7 +1626,11 @@ class SyncCoordinator(
                 val remaining = outboxDao.getPendingForUser(userId)
                 val hasActionablePending = remaining.any { op ->
                     val paused = op.documentId?.let { documentDao.getById(it)?.syncPaused } == true
-                    !paused && (op.entityType != SyncEntityType.DOCUMENT_BINARY || _driveAuthorized.value)
+                    val waitingForDriveImages = op.entityType == SyncEntityType.ANNOTATION && !_driveAuthorized.value &&
+                        (annotationDao.getById(op.entityId)?.toDomain()?.let { a ->
+                            !a.deleted && a.payload.images.any { !it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) }
+                        } == true)
+                    !paused && (op.entityType != SyncEntityType.DOCUMENT_BINARY || _driveAuthorized.value) && !waitingForDriveImages
                 }
                 if (hasActionablePending) {
                     enqueueBackgroundWorker(userId, prefs.wifiOnlySync)
@@ -1690,7 +1774,7 @@ class SyncCoordinator(
             }
             SyncEntityType.ANNOTATION -> {
                 val ann = annotationDao.getById(op.entityId)?.toDomain() ?: return Result.success(Unit)
-                pushAnnotationWithImageChunks(ann)
+                pushAnnotationWithDriveImages(ann)
             }
             SyncEntityType.BOOKMARK -> {
                 val bm = bookmarkDao.getById(op.entityId)?.toDomain() ?: return Result.success(Unit)
@@ -1722,134 +1806,128 @@ class SyncCoordinator(
     private fun prepareAnnotationForLocalStorage(ann: PdfAnnotation): PdfAnnotation {
         val imgs = ann.payload.images
         if (imgs.isEmpty()) return ann
-        val totalLen = imgs.sumOf { it.length }
-        if (totalLen <= LOCAL_INLINE_IMAGE_THRESHOLD_CHARS) return ann
         val refs = imgs.map { PdfDocumentManager.persistStickyImageToFile(appContext, it) }
-        return ann.copy(payload = ann.payload.copy(images = refs))
+        return if (refs == imgs) ann else ann.copy(payload = ann.payload.copy(images = refs))
     }
 
     private fun chunkCountPrefsKey(annId: String): String = "img_chunks_$annId"
 
     private fun pendingDriveDeleteKey(docId: String): String = "pending_drive_del_$docId"
 
-    private suspend fun pushAnnotationWithImageChunks(ann: PdfAnnotation): Result<Unit> {
-        val hydratedImages = ann.payload.images.mapNotNull { entry ->
-            PdfDocumentManager.readStickyImageBase64(appContext, entry)
+    private suspend fun cleanupLegacyFirestoreImageChunks(ann: PdfAnnotation, prevChunkCount: Int) {
+        if (prevChunkCount <= 0) return
+        for (idx in 1..prevChunkCount) {
+            remote.upsertAnnotation(
+                PdfAnnotation(
+                    id = "${ann.id}_ic_$idx",
+                    documentId = ann.documentId,
+                    userId = ann.userId,
+                    pageIndex = ann.pageIndex,
+                    type = AnnotationType.STICKY_NOTE,
+                    colorArgb = ann.colorArgb,
+                    strokeWidthNorm = 0f,
+                    opacity = 0f,
+                    payload = com.example.model.AnnotationPayload(),
+                    anchorText = "$IMAGE_CHUNK_PREFIX${ann.id}:$idx:0:${ann.version}",
+                    version = ann.version + 1L,
+                    updatedAtClientMs = ann.updatedAtClientMs,
+                    updatedByDeviceId = ann.updatedByDeviceId,
+                    deleted = true
+                )
+            )
         }
+        localDeletePrefs.edit().remove(chunkCountPrefsKey(ann.id)).apply()
+    }
+
+    private suspend fun pushAnnotationWithDriveImages(ann: PdfAnnotation): Result<Unit> {
         val prevChunkCount = localDeletePrefs.getInt(chunkCountPrefsKey(ann.id), 0)
 
-        if (ann.deleted || hydratedImages.isEmpty()) {
+        if (ann.deleted || ann.payload.images.isEmpty()) {
             val baseAnn = ann.copy(payload = ann.payload.copy(images = emptyList()))
             val mainRes = remote.upsertAnnotation(baseAnn)
             if (mainRes.isFailure) return mainRes
-            for (idx in 1..prevChunkCount) {
-                remote.upsertAnnotation(
-                    PdfAnnotation(
-                        id = "${ann.id}_ic_$idx",
-                        documentId = ann.documentId,
-                        userId = ann.userId,
-                        pageIndex = ann.pageIndex,
-                        type = AnnotationType.STICKY_NOTE,
-                        colorArgb = ann.colorArgb,
-                        strokeWidthNorm = 0f,
-                        opacity = 0f,
-                        payload = com.example.model.AnnotationPayload(),
-                        anchorText = "$IMAGE_CHUNK_PREFIX${ann.id}:$idx:0:${ann.version}",
-                        version = ann.version + 1L,
-                        updatedAtClientMs = ann.updatedAtClientMs,
-                        updatedByDeviceId = ann.updatedByDeviceId,
-                        deleted = true
-                    )
-                )
-            }
-            if (prevChunkCount > 0) {
-                localDeletePrefs.edit().remove(chunkCountPrefsKey(ann.id)).apply()
-            }
+            cleanupLegacyFirestoreImageChunks(ann, prevChunkCount)
             return Result.success(Unit)
         }
 
-        // Split individual full-resolution images that exceed SINGLE_IMAGE_SLICE_MAX_CHARS into ordered slices,
-        // then pack slices so every Firestore annotation document stays comfortably below the 300 KB payloadJson rule.
-        val wireEntries = packImagesForWire(hydratedImages)
-        val basePayloadLen = com.example.model.AnnotationPayloadCodec.encode(
-            ann.payload.copy(images = emptyList())
-        ).length + 16
-        val chunks = mutableListOf<MutableList<String>>()
-        var currentChunk = mutableListOf<String>()
-        var currentLen = basePayloadLen
-        for (entry in wireEntries) {
-            val itemCost = entry.length + 4
-            if (currentLen + itemCost > REMOTE_IMAGE_CHUNK_MAX_CHARS) {
-                if (currentChunk.isNotEmpty() || chunks.isEmpty()) {
-                    chunks.add(currentChunk)
-                }
-                currentChunk = mutableListOf(entry)
-                currentLen = 20 + itemCost
-            } else {
-                currentChunk.add(entry)
-                currentLen += itemCost
+        val needsDriveUpload = ann.payload.images.any { !it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) }
+        if (needsDriveUpload && !_driveAuthorized.value && !fileStorage.isAuthorized()) {
+            _driveAuthorized.value = false
+            return Result.failure(DriveAuthRequiredException("Connect Google Drive to sync sticky note images."))
+        }
+
+        val driveRefs = mutableListOf<String>()
+        for (entry in ann.payload.images) {
+            if (entry.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX)) {
+                driveRefs += entry
+                continue
             }
-        }
-        if (currentChunk.isNotEmpty()) {
-            chunks.add(currentChunk)
-        }
-        if (chunks.isEmpty()) {
-            chunks.add(mutableListOf())
-        }
-
-        val overflowCount = (chunks.size - 1).coerceAtLeast(0)
-        for (idx in 1..overflowCount) {
-            val chunkDoc = PdfAnnotation(
-                id = "${ann.id}_ic_$idx",
-                documentId = ann.documentId,
-                userId = ann.userId,
-                pageIndex = ann.pageIndex,
-                type = AnnotationType.STICKY_NOTE,
-                colorArgb = ann.colorArgb,
-                strokeWidthNorm = 0f,
-                opacity = 0f,
-                payload = com.example.model.AnnotationPayload(images = chunks[idx]),
-                anchorText = "$IMAGE_CHUNK_PREFIX${ann.id}:$idx:$overflowCount:${ann.version}",
-                version = ann.version,
-                updatedAtClientMs = ann.updatedAtClientMs,
-                updatedByDeviceId = ann.updatedByDeviceId,
-                deleted = false
+            val (localFile, sha256) = PdfDocumentManager.ensureLocalStickyImageFile(appContext, entry)
+                ?: return Result.failure(IOException("Sticky note image file is missing on this device."))
+            val uploadRes = fileStorage.uploadStickyImage(
+                localFile = localFile,
+                remoteName = "scholarink_img_$sha256.img",
+                contentHash = sha256
             )
-            val chunkRes = remote.upsertAnnotation(chunkDoc)
-            if (chunkRes.isFailure) return chunkRes
+            if (uploadRes.isFailure) {
+                val err = uploadRes.exceptionOrNull()
+                if (err is DriveAuthRequiredException) {
+                    _driveAuthorized.value = false
+                }
+                return Result.failure(err ?: IOException("Failed to upload sticky note image to Google Drive."))
+            }
+            val driveId = uploadRes.getOrThrow()
+            driveRefs += PdfDocumentManager.formatDriveImageRef(driveId, "$sha256.img")
         }
 
-        val primaryAnn = ann.copy(payload = ann.payload.copy(images = chunks.first()))
-        val mainRes = remote.upsertAnnotation(primaryAnn)
+        val remoteAnn = ann.copy(payload = ann.payload.copy(images = driveRefs))
+        val mainRes = remote.upsertAnnotation(remoteAnn)
         if (mainRes.isFailure) return mainRes
 
-        if (prevChunkCount > overflowCount) {
-            for (idx in (overflowCount + 1)..prevChunkCount) {
-                remote.upsertAnnotation(
-                    PdfAnnotation(
-                        id = "${ann.id}_ic_$idx",
-                        documentId = ann.documentId,
-                        userId = ann.userId,
-                        pageIndex = ann.pageIndex,
-                        type = AnnotationType.STICKY_NOTE,
-                        colorArgb = ann.colorArgb,
-                        strokeWidthNorm = 0f,
-                        opacity = 0f,
-                        payload = com.example.model.AnnotationPayload(),
-                        anchorText = "$IMAGE_CHUNK_PREFIX${ann.id}:$idx:$overflowCount:${ann.version}",
-                        version = ann.version + 1L,
-                        updatedAtClientMs = ann.updatedAtClientMs,
-                        updatedByDeviceId = ann.updatedByDeviceId,
-                        deleted = true
-                    )
-                )
+        if (driveRefs != ann.payload.images) {
+            val latestLocal = annotationDao.getById(ann.id)?.toDomain()
+            if (latestLocal != null && !latestLocal.deleted && latestLocal.version <= ann.version) {
+                annotationDao.upsert(latestLocal.copy(payload = remoteAnn.payload).toEntity())
             }
         }
-        localDeletePrefs.edit().apply {
-            if (overflowCount > 0) putInt(chunkCountPrefsKey(ann.id), overflowCount)
-            else remove(chunkCountPrefsKey(ann.id))
-        }.apply()
+
+        cleanupLegacyFirestoreImageChunks(ann, prevChunkCount)
         return Result.success(Unit)
+    }
+
+    private suspend fun downloadMissingStickyImages(entries: List<String>) {
+        if (entries.isEmpty()) return
+        val parsedMissing = entries.asSequence()
+            .filter { it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX) }
+            .mapNotNull { entry ->
+                val ref = PdfDocumentManager.parseDriveImageRef(entry) ?: return@mapNotNull null
+                val dest = PdfDocumentManager.localStickyImageFile(appContext, entry) ?: return@mapNotNull null
+                if (dest.exists() && dest.length() > 0L) return@mapNotNull null
+                ref to dest
+            }
+            .distinctBy { it.first.driveFileId }
+            .toList()
+        if (parsedMissing.isEmpty()) return
+        if (!connectivityObserver.readCurrentState().isOnline) return
+        if (!_driveAuthorized.value && !fileStorage.isAuthorized()) {
+            _driveAuthorized.value = false
+            return
+        }
+
+        var downloadedAny = false
+        for ((ref, destFile) in parsedMissing) {
+            val res = fileStorage.downloadStickyImage(ref.driveFileId, destFile)
+            if (res.isSuccess) {
+                downloadedAny = true
+            } else if (res.exceptionOrNull() is DriveAuthRequiredException) {
+                _driveAuthorized.value = false
+                break
+            }
+        }
+        if (downloadedAny) {
+            _driveAuthorized.value = true
+            _stickyImageVersion.value = _stickyImageVersion.value + 1
+        }
     }
 
     private data class ParsedImageChunk(
@@ -1870,24 +1948,6 @@ class SyncCoordinator(
         val total = parts[2].toIntOrNull() ?: return null
         val version = parts[3].toLongOrNull() ?: return null
         return ParsedImageChunk(parentId, index, total, version, ann)
-    }
-
-    private fun packImagesForWire(base64Images: List<String>): List<String> {
-        val result = mutableListOf<String>()
-        base64Images.forEachIndexed { imgIdx, b64 ->
-            if (b64.length <= SINGLE_IMAGE_SLICE_MAX_CHARS) {
-                result.add(b64)
-            } else {
-                val totalParts = (b64.length + SINGLE_IMAGE_SLICE_MAX_CHARS - 1) / SINGLE_IMAGE_SLICE_MAX_CHARS
-                var offset = 0
-                for (partIdx in 0 until totalParts) {
-                    val end = (offset + SINGLE_IMAGE_SLICE_MAX_CHARS).coerceAtMost(b64.length)
-                    result.add("$IMAGE_PART_PREFIX$imgIdx:$partIdx:$totalParts:${b64.substring(offset, end)}")
-                    offset = end
-                }
-            }
-        }
-        return result
     }
 
     private fun unpackImagesFromWire(wireEntries: List<String>): List<String> {
@@ -1942,6 +2002,7 @@ class SyncCoordinator(
             }
         }
 
+        val driveRefsToDownload = mutableListOf<String>()
         for (rawRemote in regularDocs) {
             val rawChunks = chunksByParent[rawRemote.id].orEmpty()
             val mergedRemote = if (!rawRemote.deleted && (rawChunks.isNotEmpty() || rawRemote.payload.images.any { it.startsWith(IMAGE_PART_PREFIX) })) {
@@ -1962,11 +2023,17 @@ class SyncCoordinator(
                 prepareAnnotationForLocalStorage(rawRemote)
             }
 
+            if (!mergedRemote.deleted) {
+                driveRefsToDownload += mergedRemote.payload.images.filter {
+                    it.startsWith(PdfDocumentManager.DRIVE_IMAGE_REF_PREFIX)
+                }
+            }
+
             val local = annotationDao.getById(mergedRemote.id)?.toDomain()
             val pending = outboxDao.hasPending(userId, SyncEntityType.ANNOTATION, mergedRemote.id)
             when (val outcome = ConflictResolver.resolveAnnotation(local, mergedRemote, pending, currentDeviceId)) {
                 is AnnotationMergeOutcome.KeepLocal -> {
-                    // Preserve newly reassembled overflow chunks when parent annotation version matches
+                    // Preserve newly resolved image refs when parent annotation version matches
                     val keepAnn = if (!pending && local != null && local.version == mergedRemote.version &&
                         (mergedRemote.payload.images.size > local.payload.images.size ||
                             (mergedRemote.payload.images.isNotEmpty() && mergedRemote.payload.images != local.payload.images))
@@ -1986,14 +2053,12 @@ class SyncCoordinator(
                 }
             }
         }
+        downloadMissingStickyImages(driveRefsToDownload)
     }
 
     private companion object {
         const val TAG = "SyncCoordinator"
         const val IMAGE_CHUNK_PREFIX = "__scholar_img_chunk__:"
         const val IMAGE_PART_PREFIX = "__imgpart__:"
-        const val SINGLE_IMAGE_SLICE_MAX_CHARS = 220_000
-        const val REMOTE_IMAGE_CHUNK_MAX_CHARS = 240_000
-        const val LOCAL_INLINE_IMAGE_THRESHOLD_CHARS = 120_000
     }
 }
