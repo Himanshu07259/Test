@@ -972,6 +972,7 @@ class SyncCoordinator(
                 driveFileId = if (deleteFromDrive) null else current.driveFileId,
                 localFilePath = null,
                 thumbnailPath = null,
+                thumbnailBase64 = null,
                 version = current.version + 1L,
                 updatedAtClientMs = System.currentTimeMillis(),
                 updatedByDeviceId = currentDeviceId

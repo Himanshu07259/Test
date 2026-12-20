@@ -103,9 +103,13 @@ object ConflictResolver {
             winner.lastReadPage
         }
 
-        val mergedThumbBase64 = winner.thumbnailBase64?.takeIf { it.isNotBlank() }
-            ?: remote.thumbnailBase64?.takeIf { it.isNotBlank() }
-            ?: local.thumbnailBase64?.takeIf { it.isNotBlank() }
+        val mergedThumbBase64 = if (winner.deleted) {
+            null
+        } else {
+            winner.thumbnailBase64?.takeIf { it.isNotBlank() }
+                ?: remote.thumbnailBase64?.takeIf { it.isNotBlank() }
+                ?: local.thumbnailBase64?.takeIf { it.isNotBlank() }
+        }
 
         return winner.copy(
             driveFileId = mergedDriveId,

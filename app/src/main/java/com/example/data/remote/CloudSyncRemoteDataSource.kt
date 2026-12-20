@@ -544,7 +544,9 @@ class FirestoreRemoteDataSource(
                 put("deleted", doc.deleted)
                 put("syncPaused", doc.syncPaused)
                 put("favorite", doc.favorite)
-                doc.thumbnailBase64?.takeIf { it.isNotBlank() }?.let { put("thumbnailBase64", it.take(40000)) }
+                if (!doc.deleted) {
+                    doc.thumbnailBase64?.takeIf { it.isNotBlank() }?.let { put("thumbnailBase64", it.take(40000)) }
+                }
                 put("createdAt", FieldValue.serverTimestamp())
                 put("updatedAt", FieldValue.serverTimestamp())
             }
@@ -571,8 +573,12 @@ class FirestoreRemoteDataSource(
             } else if (doc.deleted || clearDriveFileId) {
                 updateMap["driveFileId"] = FieldValue.delete()
             }
-            doc.thumbnailBase64?.takeIf { it.isNotBlank() }?.let {
-                updateMap["thumbnailBase64"] = it.take(40000)
+            if (doc.deleted) {
+                updateMap["thumbnailBase64"] = FieldValue.delete()
+            } else {
+                doc.thumbnailBase64?.takeIf { it.isNotBlank() }?.let {
+                    updateMap["thumbnailBase64"] = it.take(40000)
+                }
             }
 
             upsertPreservingCreatedAt(ref, createMap, updateMap)

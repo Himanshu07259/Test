@@ -2150,6 +2150,55 @@ class MultiDeviceSyncTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun `scenario 37 - deleting or removing a PDF clears thumbnailBase64 from Firestore and conflict merge`() = runBlocking {
+        val syncA = createCoordinator(dbA, tempDirA)
+        val syncB = createCoordinator(dbB, tempDirB)
+
+        val pdfLocal = writeSamplePdfFile(tempDirA, "local_thumb.pdf", "Local PDF with thumbnail")
+        val localDoc = (syncA.registerImportedPdf(
+            userId = userId,
+            title = "Local Thumb",
+            contentHash = "sha256_localthumb_001122334455",
+            fileSizeBytes = pdfLocal.length(),
+            pageCount = 5,
+            localFile = pdfLocal,
+            thumbnailPath = null,
+            folderId = null,
+            thumbnailBase64 = "thumb_local_base64_data",
+            markOpened = true
+        ) as ImportPdfOutcome.Imported).document
+
+        syncA.syncNow(userId)
+        assertEquals(
+            "thumb_local_base64_data",
+            cloudRemote.fetchAllDocuments(userId).getOrThrow().first { it.id == localDoc.id }.thumbnailBase64
+        )
+
+        // Device B pulls it first so it also holds the thumbnail locally
+        syncB.syncNow(userId)
+        assertEquals(
+            "thumb_local_base64_data",
+            dbB.documentDao().getById(localDoc.id)?.thumbnailBase64
+        )
+
+        // Removing the local-only PDF tombstones it everywhere and clears thumbnailBase64
+        syncA.removeDocumentFromAppLocally(localDoc)
+        syncA.syncNow(userId)
+
+        val remoteAfterRemove = cloudRemote.fetchAllDocuments(userId).getOrThrow().first { it.id == localDoc.id }
+        assertTrue(remoteAfterRemove.deleted)
+        assertEquals(null, remoteAfterRemove.thumbnailBase64)
+        assertEquals(null, dbA.documentDao().getById(localDoc.id)?.thumbnailBase64)
+
+        // Device B syncs the tombstone and must NOT resurrect the old thumbnail
+        syncB.syncNow(userId)
+        val onB = dbB.documentDao().getById(localDoc.id)
+        assertNotNull(onB)
+        assertTrue(onB!!.deleted)
+        assertEquals(null, onB.thumbnailBase64)
+    }
 }
 
 private class InMemoryCloudRemote : CloudSyncRemoteDataSource {
@@ -2199,7 +2248,13 @@ private class InMemoryCloudRemote : CloudSyncRemoteDataSource {
         if (failWrites) return Result.failure(IllegalStateException("Offline"))
         val existing = docs.value[doc.id]
         val resolvedDriveId = doc.driveFileId ?: if (doc.deleted || clearDriveFileId) null else existing?.driveFileId
-        val cloudOnly = doc.copy(driveFileId = resolvedDriveId, localFilePath = null, thumbnailPath = null)
+        val resolvedThumb = if (doc.deleted) null else doc.thumbnailBase64
+        val cloudOnly = doc.copy(
+            driveFileId = resolvedDriveId,
+            localFilePath = null,
+            thumbnailPath = null,
+            thumbnailBase64 = resolvedThumb
+        )
         docs.value = docs.value + (doc.id to cloudOnly)
         return Result.success(Unit)
     }
